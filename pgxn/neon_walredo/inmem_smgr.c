@@ -32,6 +32,10 @@
 
 #include "inmem_smgr.h"
 
+#if PG_MAJORVERSION_NUM >= 18
+#include "../neon/neon_aio.h"
+#endif
+
 /* Size of the in-memory smgr: XLR_MAX_BLOCK_ID is 32, so assume that 64 will be enough */
 #define MAX_PAGES 64
 
@@ -361,8 +365,47 @@ inmem_registersync(SMgrRelation reln, ForkNumber forknum)
 }
 #endif
 
+#if PG_MAJORVERSION_NUM >= 18
+/*
+ * Postgres 18: every buffered read goes through smgrstartreadv(). The pages
+ * live in this process's memory, so read them synchronously and complete the
+ * AIO handle in place (see neon_aio.h).
+ */
+static void
+inmem_startreadv(PgAioHandle *ioh, SMgrRelation reln, ForkNumber forknum,
+				 BlockNumber blkno, void **buffers, BlockNumber nblocks)
+{
+	inmem_readv(reln, forknum, blkno, buffers, nblocks);
+	neon_aio_complete_readv_sync(ioh, reln, forknum, blkno, buffers, nblocks);
+}
+
+static uint32
+inmem_maxcombine(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum)
+{
+	return PG_IOV_MAX;
+}
+
+static int
+inmem_fd(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
+		 uint32 *off)
+{
+	elog(ERROR, "the WAL-redo in-memory smgr has no file descriptors");
+	return -1;					/* keep compiler quiet */
+}
+
+/* The in-memory smgr serves every relation in the WAL-redo process */
+static bool
+inmem_owns(RelFileLocator rlocator, ProcNumber backend, char relpersistence)
+{
+	return true;
+}
+#endif
+
 static const struct f_smgr inmem_smgr =
 {
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_name = "neon_walredo_inmem",
+#endif
 	.smgr_init = inmem_init,
 	.smgr_shutdown = NULL,
 	.smgr_open = inmem_open,
@@ -392,12 +435,26 @@ static const struct f_smgr inmem_smgr =
 	.smgr_registersync = inmem_registersync,
 #endif
 
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_maxcombine = inmem_maxcombine,
+	.smgr_startreadv = inmem_startreadv,
+	.smgr_fd = inmem_fd,
+	.smgr_owns = inmem_owns,
+#else
 	.smgr_start_unlogged_build = NULL,
 	.smgr_finish_unlogged_build_phase_1 = NULL,
 	.smgr_end_unlogged_build = NULL,
 	.smgr_read_slru_segment = NULL,
+#endif
 };
 
+#if PG_MAJORVERSION_NUM >= 18
+void
+smgr_register_inmem(void)
+{
+	(void) smgrregister(&inmem_smgr);
+}
+#else
 const f_smgr *
 smgr_inmem(ProcNumber backend, NRelFileInfo rinfo)
 {
@@ -408,6 +465,7 @@ smgr_inmem(ProcNumber backend, NRelFileInfo rinfo)
 	// else
 	return &inmem_smgr;
 }
+#endif
 
 void
 smgr_init_inmem()

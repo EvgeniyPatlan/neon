@@ -100,6 +100,9 @@
 #include "replication/walsender.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
+#if PG_MAJORVERSION_NUM >= 18
+#include "storage/aio_subsys.h"
+#endif
 #include "storage/dsm.h"
 #if PG_MAJORVERSION_NUM >= 17
 #include "storage/dsm_registry.h"
@@ -258,6 +261,15 @@ WalRedoMain(int argc, char *argv[])
 	SetConfigOption("client_min_messages", "ERROR", PGC_SUSET,
 					PGC_S_OVERRIDE);
 
+#if PG_MAJORVERSION_NUM >= 18
+	/*
+	 * Reads are completed synchronously by the in-memory smgr; there are no
+	 * IO workers in this single process. Use the synchronous IO method, as
+	 * the compute does.
+	 */
+	SetConfigOption("io_method", "sync", PGC_POSTMASTER, PGC_S_OVERRIDE);
+#endif
+
 	/*
 	 * WAL redo does not need a large number of buffers. And speed of
 	 * DropRelationAllLocalBuffers() is proportional to the number of
@@ -269,8 +281,12 @@ WalRedoMain(int argc, char *argv[])
 	/*
 	 * install the simple in-memory smgr
 	 */
+#if PG_MAJORVERSION_NUM >= 18
+	smgr_register_inmem();
+#else
 	smgr_hook = smgr_inmem;
 	smgr_init_hook = smgr_init_inmem;
+#endif
 
 #if PG_VERSION_NUM >= 160000
 	/* make rmgr registry believe we can register the resource manager */
@@ -285,6 +301,15 @@ WalRedoMain(int argc, char *argv[])
 	max_parallel_workers = 0;
 	max_wal_senders = 0;
 	InitializeMaxBackends();
+#if PG_MAJORVERSION_NUM >= 18
+	/*
+	 * v18 sizes PMSignal shmem from the postmaster child slot pools and the
+	 * lock manager from the fast-path lock group count; both are computed
+	 * here, as PostgresSingleUserMain() does.
+	 */
+	InitPostmasterChildSlots();
+	InitializeFastPathLocks();
+#endif
 
 #if PG_VERSION_NUM >= 150000
 	process_shmem_requests();
@@ -314,6 +339,17 @@ WalRedoMain(int argc, char *argv[])
 	 * this before we can use LWLocks.
 	 */
 	InitAuxiliaryProcess();
+
+#if PG_MAJORVERSION_NUM >= 18
+	/* done by BaseInit() in normal processes */
+	pgaio_init_backend();
+	/*
+	 * v18 moved creation of the backend-local LOCALLOCK hash out of the lock
+	 * manager's shmem init into BaseInit(). Redo of VM-clearing records takes
+	 * the relation extension lock, so it is needed here.
+	 */
+	InitLockManagerAccess();
+#endif
 
 	SetProcessingMode(NormalProcessing);
 
@@ -531,32 +567,53 @@ CreateFakeSharedMemoryAndSemaphores(void)
 	CommitTsShmemInit();
 	SUBTRANSShmemInit();
 	MultiXactShmemInit();
+#if PG_MAJORVERSION_NUM >= 18
+	BufferManagerShmemInit();
+#else
 	InitBufferPool();
+#endif
 
 	/*
 	 * Set up lock manager
 	 */
+#if PG_MAJORVERSION_NUM >= 18
+	LockManagerShmemInit();
+#else
 	InitLocks();
+#endif
 
 	/*
 	 * Set up predicate lock manager
 	 */
+#if PG_MAJORVERSION_NUM >= 18
+	PredicateLockShmemInit();
+#else
 	InitPredicateLocks();
+#endif
 
 	/*
 	 * Set up process table
 	 */
 	if (!IsUnderPostmaster)
 		InitProcGlobal();
+#if PG_MAJORVERSION_NUM >= 18
+	ProcArrayShmemInit();
+	BackendStatusShmemInit();
+#else
 	CreateSharedProcArray();
 	CreateSharedBackendStatus();
+#endif
 	TwoPhaseShmemInit();
 	BackgroundWorkerShmemInit();
 
 	/*
 	 * Set up shared-inval messaging
 	 */
+#if PG_MAJORVERSION_NUM >= 18
+	SharedInvalShmemInit();
+#else
 	CreateSharedInvalidationState();
+#endif
 
 	/*
 	 * Set up interprocess signaling mechanisms
@@ -583,6 +640,10 @@ CreateFakeSharedMemoryAndSemaphores(void)
 	SyncScanShmemInit();
 	/* Skip due to the 'pg_notify' directory check */
 	/* AsyncShmemInit(); */
+#if PG_MAJORVERSION_NUM >= 18
+	/* every buffered read goes through the AIO subsystem in v18 */
+	AioShmemInit();
+#endif
 
 #ifdef EXEC_BACKEND
 
@@ -830,7 +891,16 @@ ApplyRecord(StringInfo input_message)
 	 */
 	lsn = pq_getmsgint64(input_message);
 
+#if PG_MAJORVERSION_NUM >= 18
+	/*
+	 * On v18, smgrinit() runs the init callback of every registered smgr and
+	 * also registers an on_proc_exit callback each time, which would run out
+	 * of on_proc_exit slots after a few records. Reset just the inmem smgr.
+	 */
+	smgr_init_inmem();
+#else
 	smgrinit();					/* reset inmem smgr state */
+#endif
 
 	/* note: the input must be aligned here */
 	record = (XLogRecord *) pq_getmsgbytes(input_message, sizeof(XLogRecord));

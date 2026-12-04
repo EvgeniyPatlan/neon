@@ -51,6 +51,17 @@ LwLsnCacheCtl* LwLsnCache;
 
 static int lwlsn_cache_size = (128 * 1024); 
 
+#if PG_MAJORVERSION_NUM >= 18
+/*
+ * Up to v17 the Neon Postgres fork provides a built-in LastWrittenLsn LWLock
+ * (lwlocklist.h). The v18 fork moved the last-written LSN cache out of core,
+ * so on v18 the extension requests its own named LWLock tranche.
+ */
+#define NEON_LWLSN_TRANCHE_NAME "neon_last_written_lsn"
+static LWLock *neon_lwlsn_lock = NULL;
+#define LastWrittenLsnLock (neon_lwlsn_lock)
+#endif
+
 
 static void
 lwlc_register_gucs(void)
@@ -75,9 +86,15 @@ static XLogRecPtr SetLastWrittenLSNForBlockRangeInternal(XLogRecPtr lsn,
 
 
 /* These hold the set_lwlsn_* hooks which were installed before ours, if any */
+#if PG_MAJORVERSION_NUM < 18
+/*
+ * The v18 fork only calls the db, relation and max hooks; the per-block
+ * last-written LSN is only ever set by this extension itself.
+ */
 static set_lwlsn_block_range_hook_type prev_set_lwlsn_block_range_hook = NULL;
 static set_lwlsn_block_v_hook_type prev_set_lwlsn_block_v_hook = NULL;
 static set_lwlsn_block_hook_type prev_set_lwlsn_block_hook = NULL;
+#endif
 static set_max_lwlsn_hook_type prev_set_max_lwlsn_hook = NULL;
 static set_lwlsn_relation_hook_type prev_set_lwlsn_relation_hook = NULL;
 static set_lwlsn_db_hook_type prev_set_lwlsn_db_hook = NULL;
@@ -92,12 +109,14 @@ init_lwlsncache(void)
 	
 	lwlc_register_gucs();
 
+#if PG_MAJORVERSION_NUM < 18
 	prev_set_lwlsn_block_range_hook = set_lwlsn_block_range_hook;
 	set_lwlsn_block_range_hook = neon_set_lwlsn_block_range;
 	prev_set_lwlsn_block_v_hook = set_lwlsn_block_v_hook;
 	set_lwlsn_block_v_hook = neon_set_lwlsn_block_v;
 	prev_set_lwlsn_block_hook = set_lwlsn_block_hook;
 	set_lwlsn_block_hook = neon_set_lwlsn_block;
+#endif
 	prev_set_max_lwlsn_hook = set_max_lwlsn_hook;
 	set_max_lwlsn_hook = neon_set_max_lwlsn;
 	prev_set_lwlsn_relation_hook = set_lwlsn_relation_hook;
@@ -115,6 +134,10 @@ LwLsnCacheShmemRequest(void)
 	requested_size += hash_estimate_size(lwlsn_cache_size, sizeof(LastWrittenLsnCacheEntry));
 
 	RequestAddinShmemSpace(requested_size);
+
+#if PG_MAJORVERSION_NUM >= 18
+	RequestNamedLWLockTranche(NEON_LWLSN_TRANCHE_NAME, 1);
+#endif
 }
 
 void
@@ -122,6 +145,11 @@ LwLsnCacheShmemInit(void)
 {
 	static HASHCTL info;
 	bool found;
+
+#if PG_MAJORVERSION_NUM >= 18
+	neon_lwlsn_lock = &(GetNamedLWLockTranche(NEON_LWLSN_TRANCHE_NAME))->lock;
+#endif
+
 	if (lwlsn_cache_size > 0)
 	{
 		info.keysize = sizeof(BufferTag);

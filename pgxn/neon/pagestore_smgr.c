@@ -72,6 +72,11 @@
 #include "access/xlogrecovery.h"
 #endif
 
+#if PG_MAJORVERSION_NUM >= 18
+#include "storage/fd.h"
+#include "neon_aio.h"
+#endif
+
 #include "access/nbtree.h"
 #include "storage/bufpage.h"
 #include "access/xlog_internal.h"
@@ -1042,7 +1047,7 @@ neon_zeroextend(SMgrRelation reln, ForkNumber forkNum, BlockNumber blocknum,
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg(NEON_TAG "cannot extend file \"%s\" beyond %u blocks",
-						relpath(reln->smgr_rlocator, forkNum),
+						NEON_RELPATH_STR(relpath(reln->smgr_rlocator, forkNum)),
 						InvalidBlockNumber)));
 
 	if (debug_compare_local)
@@ -2127,8 +2132,13 @@ neon_end_unlogged_build(SMgrRelation reln)
 
 #define STRPREFIX(str, prefix) (strncmp(str, prefix, strlen(prefix)) == 0)
 
+#if PG_MAJORVERSION_NUM >= 18
+static int
+neon_read_slru_segment(SMgrRelation reln, const char* path, int64 segno, void* buffer)
+#else
 static int
 neon_read_slru_segment(SMgrRelation reln, const char* path, int segno, void* buffer)
+#endif
 {
 	XLogRecPtr	request_lsn,
 				not_modified_since;
@@ -2217,9 +2227,205 @@ AtEOXact_neon(XactEvent event, void *arg)
 	communicator_reconfigure_timeout_if_needed();
 }
 
+#if PG_MAJORVERSION_NUM >= 18
+/*
+ * Postgres 18 support.
+ *
+ * The v18 Neon fork registers storage managers with smgrregister() and picks
+ * the owner of each SMgrRelation with the smgr_owns callback (the most
+ * recently registered smgr that claims a relation wins), instead of v14-v17's
+ * smgr_hook. The neon smgr claims every relation that is not a temporary
+ * relation of some backend, exactly the set that v17's smgr_neon() returned
+ * &neon_smgr for; temporary relations go to md.c. Unlogged relations, the
+ * local phase of unlogged index builds and relations of unknown persistence
+ * keep being dispatched to md.c inside the neon_* functions, on the
+ * relpersistence stored in the SMgrRelation, as on v17.
+ *
+ * Unlogged builds and SLRU download are hooks in the v18 fork rather than
+ * f_smgr members; the hook wrappers below call the v17 implementations.
+ */
+static SmgrId neon_smgr_id = -1;
+
+static bool
+neon_owns(RelFileLocator rlocator, ProcNumber backend, char relpersistence)
+{
+	/* Don't use page server for temp relations */
+	if (backend != INVALID_PROC_NUMBER || relpersistence == RELPERSISTENCE_TEMP)
+		return false;
+	return true;
+}
+
+/*
+ * Is this relation read from the page server (rather than local md.c files)?
+ */
+static bool
+neon_rel_is_remote(SMgrRelation reln)
+{
+	return reln->smgr_relpersistence == RELPERSISTENCE_PERMANENT &&
+		!RelFileInfoEquals(unlogged_build_rel_info, InfoFromSMgrRel(reln));
+}
+
+/*
+ *	neon_maxcombine() -- largest read that neon_readv() accepts
+ */
+static uint32
+neon_maxcombine(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum)
+{
+	if (!neon_rel_is_remote(reln))
+		return mdmaxcombine(reln, forknum, blocknum);
+
+	return PG_IOV_MAX;
+}
+
+/*
+ *	neon_startreadv() -- smgr_startreadv for the neon smgr
+ *
+ * Neon requires io_method=sync (checked in _PG_init). Local relations go
+ * through md.c's AIO path. Pages of permanent relations are read
+ * synchronously with neon_readv() -- the same prefetch, LFC and getpage@LSN
+ * path, with the same request LSNs, as smgrreadv() -- and the AIO handle is
+ * then completed in place by neon_aio_complete_readv_sync() (see
+ * neon_aio.h). If the read fails, neon_readv() raises an ERROR before the
+ * handle was staged; the handle is then released by resource owner cleanup
+ * and the buffers' IO by AbortBufferIO(), as for an md.c read that fails to
+ * start.
+ */
+static void
+neon_startreadv(PgAioHandle *ioh, SMgrRelation reln, ForkNumber forknum,
+				BlockNumber blocknum, void **buffers, BlockNumber nblocks)
+{
+	if (reln->smgr_relpersistence == 0)
+		neon_log(ERROR, "cannot call smgrstartreadv() on rel with unknown persistence");
+
+	if (!neon_rel_is_remote(reln))
+	{
+		mdstartreadv(ioh, reln, forknum, blocknum, buffers, nblocks);
+		return;
+	}
+
+	neon_readv(reln, forknum, blocknum, buffers, nblocks);
+
+	neon_aio_complete_readv_sync(ioh, reln, forknum, blocknum, buffers,
+								 nblocks);
+}
+
+/*
+ *	neon_fd() -- smgr_fd, only used to reopen files in IO workers
+ */
+static int
+neon_fd(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
+		uint32 *off)
+{
+	if (!neon_rel_is_remote(reln))
+		return mdfd(reln, forknum, blocknum, off);
+
+	neon_log(ERROR, "relation %u/%u/%u is not stored in a local file",
+			 RelFileInfoFmt(InfoFromSMgrRel(reln)));
+	return -1;					/* keep compiler quiet */
+}
+
+static bool
+neon_smgr_owns_reln(SMgrRelation reln)
+{
+	return neon_smgr_id >= 0 && reln->smgr_which == neon_smgr_id;
+}
+
+/*
+ * Unlogged build hooks. On v17 these were f_smgr members, so they only ran
+ * for relations owned by the neon smgr; keep that.
+ */
+static void
+neon_start_unlogged_build_hook(SMgrRelation reln)
+{
+	if (neon_smgr_owns_reln(reln))
+		neon_start_unlogged_build(reln);
+}
+
+static void
+neon_finish_unlogged_build_phase_1_hook(SMgrRelation reln)
+{
+	if (neon_smgr_owns_reln(reln))
+		neon_finish_unlogged_build_phase_1(reln);
+}
+
+static void
+neon_end_unlogged_build_hook(SMgrRelation reln)
+{
+	if (neon_smgr_owns_reln(reln))
+		neon_end_unlogged_build(reln);
+}
+
+/*
+ * read_slru_segment_hook: download an SLRU segment from the page server and
+ * write it to 'path'. On v17 core did the write; on v18 the hook does it.
+ * Returns false if the page server doesn't have the segment.
+ */
+static bool
+neon_read_slru_segment_hook(const char *path, int64 segno)
+{
+	char	   *buffer;
+	int			n_blocks;
+	int			fd;
+	ssize_t		len;
+
+	buffer = palloc(BLCKSZ * SLRU_PAGES_PER_SEGMENT);
+
+	n_blocks = neon_read_slru_segment(NULL, path, segno, buffer);
+	if (n_blocks <= 0)
+	{
+		pfree(buffer);
+		return false;
+	}
+
+	fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+	if (fd < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg(NEON_TAG "could not create file \"%s\": %m", path)));
+
+	len = (ssize_t) n_blocks * BLCKSZ;
+	errno = 0;
+	pgstat_report_wait_start(WAIT_EVENT_SLRU_WRITE);
+	if (pg_pwrite(fd, buffer, len, 0) != len)
+	{
+		pgstat_report_wait_end();
+		/* if write didn't set errno, assume problem is no disk space */
+		if (errno == 0)
+			errno = ENOSPC;
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg(NEON_TAG "could not write file \"%s\": %m", path)));
+	}
+	pgstat_report_wait_end();
+
+	if (CloseTransientFile(fd) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg(NEON_TAG "could not close file \"%s\": %m", path)));
+
+	pfree(buffer);
+	return true;
+}
+
+static void
+smgr_init_neon(void)
+{
+	RegisterXactCallback(AtEOXact_neon, NULL);
+
+	/* md.c is smgr 0 and gets initialized by smgrinit() itself */
+	neon_init();
+	communicator_init();
+}
+#endif							/* PG_MAJORVERSION_NUM >= 18 */
+
 static const struct f_smgr neon_smgr =
 {
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_name = "neon",
+	.smgr_init = smgr_init_neon,
+#else
 	.smgr_init = neon_init,
+#endif
 	.smgr_shutdown = NULL,
 	.smgr_open = neon_open,
 	.smgr_close = neon_close,
@@ -2247,13 +2453,37 @@ static const struct f_smgr neon_smgr =
 #if PG_MAJORVERSION_NUM >= 17
 	.smgr_registersync = neon_registersync,
 #endif
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_maxcombine = neon_maxcombine,
+	.smgr_startreadv = neon_startreadv,
+	.smgr_fd = neon_fd,
+	.smgr_owns = neon_owns,
+#else
 	.smgr_start_unlogged_build = neon_start_unlogged_build,
 	.smgr_finish_unlogged_build_phase_1 = neon_finish_unlogged_build_phase_1,
 	.smgr_end_unlogged_build = neon_end_unlogged_build,
 
 	.smgr_read_slru_segment = neon_read_slru_segment,
+#endif
 };
 
+#if PG_MAJORVERSION_NUM >= 18
+/*
+ * Register the neon smgr and the related hooks of the v18 fork. Called from
+ * _PG_init() (via pg_init_libpagestore()), while shared_preload_libraries
+ * are being loaded, i.e. before any backend calls smgrinit().
+ */
+void
+smgr_register_neon(void)
+{
+	neon_smgr_id = smgrregister(&neon_smgr);
+
+	start_unlogged_build_hook = neon_start_unlogged_build_hook;
+	finish_unlogged_build_phase_1_hook = neon_finish_unlogged_build_phase_1_hook;
+	end_unlogged_build_hook = neon_end_unlogged_build_hook;
+	read_slru_segment_hook = neon_read_slru_segment_hook;
+}
+#else
 const f_smgr *
 smgr_neon(ProcNumber backend, NRelFileInfo rinfo)
 {
@@ -2274,6 +2504,7 @@ smgr_init_neon(void)
 	neon_init();
 	communicator_init();
 }
+#endif
 
 
 static void

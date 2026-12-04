@@ -171,8 +171,21 @@ extern void InitMaterializedSRF(FunctionCallInfo fcinfo, bits32 flags);
 extern TimeLineID GetWALInsertionTimeLine(void);
 #endif
 
-/* format codes not present in PG17-; but available in PG18+ */
+/* relpath() returns a RelPathStr struct since v18 */
+#if PG_MAJORVERSION_NUM >= 18
+#define NEON_RELPATH_STR(rp) ((rp).str)
+#else
+#define NEON_RELPATH_STR(rp) (rp)
+#endif
+
+/* hex format codes for 64-bit integers */
+#if PG_MAJORVERSION_NUM < 18
 #define INT64_HEX_FORMAT "%" INT64_MODIFIER "x"
 #define UINT64_HEX_FORMAT "%" INT64_MODIFIER "x"
+#else
+/* v18 dropped INT64_MODIFIER in favour of the <inttypes.h> macros */
+#define INT64_HEX_FORMAT "%" PRIx64
+#define UINT64_HEX_FORMAT "%" PRIx64
+#endif
 
 #endif							/* NEON_PGVERSIONCOMPAT_H */

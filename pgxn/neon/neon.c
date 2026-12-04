@@ -23,6 +23,9 @@
 #include "replication/walsender.h"
 #include "storage/proc.h"
 #include "storage/ipc.h"
+#if PG_MAJORVERSION_NUM >= 18
+#include "storage/aio.h"
+#endif
 #include "funcapi.h"
 #include "access/htup_details.h"
 #include "utils/builtins.h"
@@ -465,6 +468,22 @@ static void DatabricksSqlErrorHookImpl(ErrorData *edata) {
 void
 _PG_init(void)
 {
+#if PG_MAJORVERSION_NUM >= 18
+	/*
+	 * Neon's smgr reads pages from the page server synchronously in
+	 * smgr_startreadv() and keeps per-backend prefetch state, so it cannot
+	 * hand reads to IO workers or io_uring. Postgres 18 read streams also only
+	 * issue prefetch advice (neon prefetch) with io_method=sync.
+	 */
+	if (io_method != IOMETHOD_SYNC)
+		ereport(FATAL,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("neon requires io_method=sync"),
+				 errdetail("io_method is set to \"%s\".",
+						   GetConfigOption("io_method", false, false)),
+				 errhint("Set io_method = sync in postgresql.conf.")));
+#endif
+
 	/*
 	 * Also load 'neon_rmgr'. This makes it unnecessary to list both 'neon'
 	 * and 'neon_rmgr' in shared_preload_libraries.
