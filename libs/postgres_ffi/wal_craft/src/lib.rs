@@ -113,7 +113,12 @@ impl Conf {
     }
 
     pub fn start_server(&self) -> anyhow::Result<PostgresServer> {
-        self.start_server_with_config(&REQUIRED_POSTGRES_CONFIG)
+        let mut config = REQUIRED_POSTGRES_CONFIG.to_vec();
+        if self.pg_version >= PgMajorVersion::PG18 {
+            // the neon extension refuses to start with any other io_method
+            config.push("io_method=sync");
+        }
+        self.start_server_with_config(&config)
     }
 
     /// Starts the server with only the given `-c` settings, e.g. without the

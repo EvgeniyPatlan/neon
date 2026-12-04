@@ -1746,6 +1746,7 @@ impl ComputeNode {
             .join("initdb");
         Command::new(initdb_bin)
             .args(["--pgdata", pgdata])
+            .args(config::initdb_version_args(&self.params.pgversion))
             .output()
             .expect("cannot start initdb process");
 
@@ -1756,6 +1757,9 @@ impl ComputeNode {
         writeln!(file, "shared_buffers=65536")?;
         writeln!(file, "port=51055")?; // Nobody should be connecting
         writeln!(file, "shared_preload_libraries = 'neon'")?;
+        for (name, value) in config::forced_pg_settings(&self.params.pgversion) {
+            writeln!(file, "{name} = '{value}'")?;
+        }
 
         // Start postgres
         info!("starting postgres");

@@ -133,6 +133,7 @@ fn parse_pg_version(human_version: &str) -> PgMajorVersion {
             "15" => return PG15,
             "16" => return PG16,
             "17" => return PG17,
+            "18" => return PG18,
             _ => {}
         },
         _ => {}
@@ -343,6 +344,12 @@ mod tests {
             parse_pg_version("PostgreSQL 14.9 (Debian 14.9-1.pgdg120+1"),
             PG14
         );
+
+        assert_eq!(
+            parse_pg_version("PostgreSQL 18.7 (9d5f0c03a2ce7641cbceb219c31eec96431e3b07)"),
+            PG18
+        );
+        assert_eq!(parse_pg_version("PostgreSQL 18devel"), PG18);
 
         assert_eq!(parse_pg_version("PostgreSQL 16devel"), PG16);
         assert_eq!(parse_pg_version("PostgreSQL 16beta1"), PG16);

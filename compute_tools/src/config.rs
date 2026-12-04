@@ -18,7 +18,40 @@ use crate::pg_helpers::{
 };
 use crate::tls::{self, SERVER_CRT, SERVER_KEY};
 
+use postgres_versioninfo::PgMajorVersion;
 use utils::shard::{ShardIndex, ShardNumber};
+
+/// Settings that compute_ctl always writes for a Postgres major version
+/// (`params.pgversion`, e.g. "v18"), after everything that comes from the
+/// spec, so that they override the spec.
+///
+/// Postgres 18: Neon's smgr only works with synchronous I/O. Reads complete
+/// in `smgr_startreadv` through the pageserver connection of the backend
+/// itself, and the read stream only issues Neon prefetch with
+/// `io_method = sync`. The neon extension refuses to start with any other
+/// value.
+pub(crate) fn forced_pg_settings(pgversion: &str) -> &'static [(&'static str, &'static str)] {
+    match parse_pgversion(pgversion) {
+        Some(version) if version >= PgMajorVersion::PG18 => &[("io_method", "sync")],
+        _ => &[],
+    }
+}
+
+/// Extra initdb arguments for a Postgres major version (`params.pgversion`).
+///
+/// Postgres 18's initdb enables data checksums by default. Neon doesn't
+/// maintain checksums (pages are reconstructed by WAL redo), so keep them off
+/// as on earlier versions.
+pub(crate) fn initdb_version_args(pgversion: &str) -> &'static [&'static str] {
+    match parse_pgversion(pgversion) {
+        Some(version) if version >= PgMajorVersion::PG18 => &["--no-data-checksums"],
+        _ => &[],
+    }
+}
+
+fn parse_pgversion(pgversion: &str) -> Option<PgMajorVersion> {
+    pgversion.trim_start_matches('v').parse().ok()
+}
 
 /// Check that `line` is inside a text file and put it there if it is not.
 /// Create file if it doesn't exist.
@@ -375,6 +408,14 @@ pub fn write_postgres_conf(
         writeln!(file, "# Databricks settings end")?;
     }
 
+    let forced = forced_pg_settings(&params.pgversion);
+    if !forced.is_empty() {
+        writeln!(file, "# Required by Neon for {}", params.pgversion)?;
+        for (name, value) in forced {
+            writeln!(file, "{name} = '{value}'")?;
+        }
+    }
+
     // This is essential to keep this line at the end of the file,
     // because it is intended to override any settings above.
     writeln!(file, "include_if_exists = 'compute_ctl_temp_override.conf'")?;
@@ -395,4 +436,126 @@ where
     file.set_len(0)?;
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    fn test_params(pgversion: &str) -> ComputeNodeParams {
+        ComputeNodeParams {
+            compute_id: "test".to_string(),
+            connstr: url::Url::parse("postgresql://cloud_admin@localhost:5432/postgres").unwrap(),
+            privileged_role_name: "neon_superuser".to_string(),
+            resize_swap_on_bind: false,
+            set_disk_quota_for_fs: None,
+            #[cfg(target_os = "linux")]
+            filecache_connstr: String::new(),
+            #[cfg(target_os = "linux")]
+            cgroup: String::new(),
+            #[cfg(target_os = "linux")]
+            vm_monitor_addr: String::new(),
+            pgdata: String::new(),
+            pgbin: String::new(),
+            pgversion: pgversion.to_string(),
+            external_http_port: 0,
+            internal_http_port: 0,
+            remote_ext_base_url: None,
+            installed_extensions_collection_interval: Arc::new(AtomicU64::new(0)),
+            instance_id: None,
+            pg_init_timeout: None,
+            pg_isready_bin: String::new(),
+            lakebase_mode: false,
+            build_tag: "test".to_string(),
+            control_plane_uri: None,
+            config_path_test_only: None,
+        }
+    }
+
+    fn test_spec(io_method: Option<&str>) -> ComputeSpec {
+        let file = File::open("tests/cluster_spec.json").unwrap();
+        let mut spec: ComputeSpec = serde_json::from_reader(file).unwrap();
+        if let Some(io_method) = io_method {
+            // set it both ways a spec can: raw postgresql.conf and settings
+            spec.cluster.postgresql_conf = Some(format!("io_method = '{io_method}'"));
+            spec.cluster
+                .settings
+                .get_or_insert_with(Vec::new)
+                .push(GenericOption {
+                    name: "io_method".to_string(),
+                    value: Some(io_method.to_string()),
+                    vartype: "enum".to_string(),
+                });
+        }
+        spec
+    }
+
+    /// Generate postgresql.conf and return its content
+    fn generate_conf(test_name: &str, pgversion: &str, spec: &ComputeSpec) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "compute_tools_config_{test_name}_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_postgres_conf(
+            &dir,
+            &test_params(pgversion),
+            spec,
+            None,
+            0,
+            &None,
+            None,
+            false,
+        )
+        .unwrap();
+        let conf = std::fs::read_to_string(dir.join("postgresql.conf")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        conf
+    }
+
+    /// The value Postgres ends up with for `name`: the last assignment wins
+    fn effective_setting(conf: &str, name: &str) -> Option<String> {
+        conf.lines()
+            .filter_map(|line| {
+                let line = line.split('#').next().unwrap().trim();
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == name).then(|| value.trim().trim_matches('\'').to_string())
+            })
+            .last()
+    }
+
+    #[test]
+    fn v18_conf_sets_io_method_sync() {
+        let conf = generate_conf("v18_default", "v18", &test_spec(None));
+        assert_eq!(
+            effective_setting(&conf, "io_method").as_deref(),
+            Some("sync")
+        );
+    }
+
+    #[test]
+    fn v18_conf_overrides_io_method_from_spec() {
+        let conf = generate_conf("v18_worker", "v18", &test_spec(Some("worker")));
+        assert_eq!(
+            effective_setting(&conf, "io_method").as_deref(),
+            Some("sync")
+        );
+    }
+
+    #[test]
+    fn initdb_args_disable_checksums_on_v18_only() {
+        assert_eq!(initdb_version_args("v18"), &["--no-data-checksums"]);
+        assert!(initdb_version_args("v17").is_empty());
+        assert!(initdb_version_args("v14").is_empty());
+    }
+
+    #[test]
+    fn v17_conf_has_no_io_method() {
+        // io_method doesn't exist before v18, so it must not be written
+        let conf = generate_conf("v17", "v17", &test_spec(None));
+        assert_eq!(effective_setting(&conf, "io_method"), None);
+    }
 }
