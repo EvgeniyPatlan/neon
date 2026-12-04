@@ -121,7 +121,7 @@ fn cli() -> Command {
                     Arg::new("pg-version")
                     .long("pg-version")
                     .help("Postgres version to use for the initial tenant")
-                    .value_parser(value_parser!(u32))
+                    .value_parser(|s: &str| s.parse::<PgMajorVersion>())
                     .required(true)
 
                 )
@@ -141,4 +141,22 @@ fn cli() -> Command {
 #[test]
 fn verify_cli() {
     cli().debug_assert();
+}
+
+#[test]
+fn parses_pg_version() {
+    for (arg, expected) in [("17", PgMajorVersion::PG17), ("18", PgMajorVersion::PG18)] {
+        let matches = cli()
+            .try_get_matches_from([
+                "wal_craft",
+                "with-initdb",
+                "--pg-version",
+                arg,
+                "simple",
+                "/tmp/x",
+            ])
+            .unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        assert_eq!(sub.get_one::<PgMajorVersion>("pg-version"), Some(&expected));
+    }
 }
