@@ -1714,6 +1714,20 @@ neon_writev(SMgrRelation reln, ForkNumber forknum, BlockNumber blkno,
 				mdwritev(reln, forknum, blkno, buffers, nblocks, skipFsync);
 				return;
 			}
+#if PG_MAJORVERSION_NUM >= 18
+			/*
+			 * Before v18, FlushBuffer() opened the relation with unknown
+			 * persistence (case 0 above), and a relation that is being built
+			 * with an unlogged build in another backend was recognized by its
+			 * local file. Since v18 it passes the persistence of the buffer,
+			 * which is permanent for those too, so check it here.
+			 */
+			if (mdexists(reln, debug_compare_local ? INIT_FORKNUM : forknum))
+			{
+				mdwritev(reln, forknum, blkno, buffers, nblocks, skipFsync);
+				return;
+			}
+#endif
 			break;
 
 		case RELPERSISTENCE_TEMP:
