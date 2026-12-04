@@ -67,6 +67,11 @@ neon_aio_complete_readv_sync(PgAioHandle *ioh, SMgrRelation reln,
 		iov[i].iov_len = BLCKSZ;
 	}
 
+	/*
+	 * The IO is performed by the time anyone could wait for it, so they must
+	 * not wait for the IO method (e.g. io_uring) to complete it.
+	 */
+	pgaio_io_set_flag(ioh, PGAIO_HF_SYNCHRONOUS);
 	pgaio_io_set_target_smgr(ioh, reln, forknum, blocknum, nblocks, false);
 	pgaio_io_register_callbacks(ioh, PGAIO_HCB_MD_READV, 0);
 
