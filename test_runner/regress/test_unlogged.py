@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from fixtures.neon_fixtures import NeonEnv, fork_at_current_lsn
+import pytest
+from fixtures.neon_fixtures import NeonEnv, fork_at_current_lsn, wait_replica_caughtup
 from fixtures.pg_version import PgVersion
 
 
@@ -55,3 +56,66 @@ def test_unlogged(neon_simple_env: NeonEnv):
         timeline_id=env.initial_timeline,
         force_image_layer_creation=True,
     )
+
+
+#
+# A read replica replays the init fork of an unlogged relation. Since PostgreSQL 18.7
+# (upstream 62760571307) sequence redo flushes an unlogged sequence's init-fork page at
+# once, and the hash index's init-page redo does the same; since v18 Neon flushes
+# init-fork buffers as unlogged, that is to a local file, which a replica never created.
+# The replica must replay each case, keep serving reads, and come back after a restart.
+# Unlogged sequences exist from v15.
+#
+@pytest.mark.parametrize("case", ["sequence", "serial", "hash_index"])
+def test_unlogged_init_fork_on_replica(neon_simple_env: NeonEnv, case: str):
+    env = neon_simple_env
+    if case != "hash_index" and env.pg_version <= PgVersion.V14:
+        pytest.skip("unlogged sequences exist from v15")
+
+    primary = env.endpoints.create_start("main", endpoint_id="primary")
+    replica = env.endpoints.new_replica_start(origin=primary, endpoint_id="replica")
+
+    pcur = primary.connect().cursor()
+    pcur.execute("CREATE TABLE logged_marker (id int)")
+    if case == "sequence":
+        # Creation writes the init fork; RESTART rewrites the sequence.
+        pcur.execute("CREATE UNLOGGED SEQUENCE useq")
+        pcur.execute("SELECT nextval('useq')")
+        pcur.execute("ALTER SEQUENCE useq RESTART WITH 100")
+        relname = "useq"
+    elif case == "serial":
+        # A serial column of an unlogged table makes an unlogged sequence;
+        # TRUNCATE ... RESTART IDENTITY rewrites it.
+        pcur.execute("CREATE UNLOGGED TABLE userial (id serial, v int)")
+        pcur.execute("INSERT INTO userial (v) VALUES (1), (2)")
+        pcur.execute("TRUNCATE userial RESTART IDENTITY")
+        relname = "userial_id_seq"
+    else:
+        pcur.execute("CREATE UNLOGGED TABLE uhash (v int)")
+        pcur.execute("CREATE INDEX uhash_idx ON uhash USING hash (v)")
+        relname = "uhash_idx"
+    pcur.execute("INSERT INTO logged_marker VALUES (1)")
+
+    def replica_serves() -> None:
+        wait_replica_caughtup(primary, replica)
+        rcur = replica.connect().cursor()
+        rcur.execute("SELECT count(*) FROM logged_marker")
+        assert rcur.fetchone() == (1,)
+        rcur.execute("SELECT relpersistence FROM pg_class WHERE relname = %s", (relname,))
+        assert rcur.fetchone() == ("u",)
+
+    replica_serves()
+    assert replica.log_contains(r'could not open file "base/\d+/\d+_init"') is None
+
+    # The replica comes back after a restart, and replays the next such change too.
+    replica.stop()
+    replica.start()
+    if case == "hash_index":
+        pcur.execute("CREATE INDEX uhash_idx2 ON uhash USING hash (v)")
+    else:
+        pcur.execute("CREATE UNLOGGED SEQUENCE useq2")
+    pcur.execute("INSERT INTO logged_marker VALUES (2)")
+    wait_replica_caughtup(primary, replica)
+    rcur = replica.connect().cursor()
+    rcur.execute("SELECT count(*) FROM logged_marker")
+    assert rcur.fetchone() == (2,)
