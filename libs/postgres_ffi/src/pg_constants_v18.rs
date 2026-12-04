@@ -23,13 +23,21 @@
 //   so an item grows from 12 to 16 bytes (SIZEOF_XL_XACT_STATS_ITEM below).
 // - xl_heap_inplace (heapam_xlog.h): offnum is now followed by dbId, tsId,
 //   relcacheInitFileInval, nmsgs and the invalidation messages;
-//   SizeOfHeapInplace became MinSizeOfHeapInplace (24). Not decoded here.
-// - Upstream RM_HEAP records register visibility map blocks (heapam_xlog.h,
-//   the HEAP_*_BLKREF_* block ids below): INSERT, DELETE, LOCK and
-//   HEAP2_MULTI_INSERT use block 0 = heap and block 1 = VM; UPDATE and
-//   HOT_UPDATE use 0 = new heap, 1 = old heap, 2 = VM of the new heap page,
-//   3 = VM of the old heap page. The record structs are unchanged.
-//   XLOG_HEAP2_LOCK_UPDATED registers no VM block on the Neon fork.
+//   SizeOfHeapInplace became MinSizeOfHeapInplace (20: offnum@0, dbId@4,
+//   tsId@8, relcacheInitFileInval@12, nmsgs@16), followed by nmsgs * 16
+//   bytes of invalidation messages. Not decoded here.
+// - Vanilla REL_18_7 (upstream f581fa729d8) registers visibility map blocks
+//   in its RM_HEAP records (heapam_xlog.h, the HEAP_*_BLKREF_* block ids
+//   below): INSERT, DELETE, LOCK and HEAP2_MULTI_INSERT use block 0 = heap
+//   and block 1 = VM; UPDATE and HOT_UPDATE use 0 = new heap, 1 = old heap,
+//   2 = VM of the new heap page, 3 = VM of the old heap page. The record
+//   structs are unchanged.
+//   The Neon fork does NOT do this: it emits insert, multi_insert, delete,
+//   lock, update and hot_update as RM_NEON records (neon_xlog.h, same
+//   format as v17) with no VM block reference, and XLOG_HEAP2_LOCK_UPDATED
+//   registers only block 0 (heap). VM bits are cleared from the
+//   XLH_*_CLEARED flags, as in v17. The HEAP_*_BLKREF_* ids only describe
+//   vanilla WAL, which a Neon compute never produces.
 // - XLOG_HASH_SQUEEZE_PAGE, MOVE_PAGE_CONTENTS, VACUUM_ONE_PAGE
 //   (hash_xlog.h): comment fix only (a4e87604bcd); hashovfl.c registers the
 //   same block ids as in 17. No struct change.

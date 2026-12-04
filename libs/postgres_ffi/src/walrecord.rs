@@ -890,9 +890,10 @@ pub mod v17 {
 }
 
 /// The WAL record structs decoded here are unchanged from 17 (see the change
-/// list in pg_constants_v18.rs). Upstream RM_HEAP records now also register
-/// visibility map blocks: the block ids are `HEAP_*_BLKREF_*` in
-/// `crate::v18::bindings`.
+/// list in pg_constants_v18.rs). On the Neon fork, heap records are RM_NEON
+/// records in the v17 format and register no visibility map block; only
+/// vanilla 18 RM_HEAP records do (block ids `HEAP_*_BLKREF_*` in
+/// `crate::v18::bindings`), and Neon computes never emit those.
 pub mod v18 {
     pub use super::v17::{
         XlEndOfRecovery, XlHeapDelete, XlHeapInsert, XlHeapLock, XlHeapLockUpdated,
