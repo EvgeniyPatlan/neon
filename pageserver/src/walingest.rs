@@ -49,7 +49,7 @@ use wal_decoder::models::*;
 use crate::ZERO_PAGE;
 use crate::context::RequestContext;
 use crate::metrics::WAL_INGEST;
-use crate::pgdatadir_mapping::{DatadirModification, Version};
+use crate::pgdatadir_mapping::{DatadirModification, Version, sets_next_multixact_offset};
 use crate::span::debug_assert_current_span_has_tenant_and_timeline_id;
 use crate::tenant::{PageReconstructError, Timeline};
 
@@ -1030,12 +1030,13 @@ impl WalIngest {
         // same, so that the multixid's members can be read before the next one's
         // CREATE_ID record arrives: multixids are assigned before they are WAL-logged,
         // so the next one's record may come much later, or after a later multixid's.
-        // Our v14-v16 Postgres branches predate the change, and don't set it.
+        // Our v14-v17 Postgres branches predate the change, and don't set it (see
+        // sets_next_multixact_offset()).
         //
         // When both offsets are on the same page, write this multixid's own offset
         // at an LSN just before this record's end LSN: two writes to the same page
         // at the same LSN would replace each other.
-        let next = if modification.tline.pg_version >= PgMajorVersion::PG17 {
+        let next = if sets_next_multixact_offset(modification.tline.pg_version) {
             let mut next_mid = xlrec.mid.wrapping_add(1);
             if next_mid < pg_constants::FIRST_MULTIXACT_ID {
                 next_mid = pg_constants::FIRST_MULTIXACT_ID;
@@ -1852,7 +1853,7 @@ mod tests {
             .create_test_timeline(TIMELINE_ID, Lsn(8), pg_version, &ctx)
             .await?;
         let mut walingest = init_walingest_test(&tline, &ctx).await?;
-        let sets_next = pg_version >= PgMajorVersion::PG17;
+        let sets_next = sets_next_multixact_offset(pg_version);
 
         let mut m = tline.begin_modification(Lsn(0x20));
         walingest
@@ -1930,7 +1931,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_multixact_next_offset() -> Result<()> {
-        check_multixact_next_offset("test_multixact_next_offset", PgMajorVersion::PG17).await
+        check_multixact_next_offset("test_multixact_next_offset", PgMajorVersion::PG18).await
+    }
+
+    #[tokio::test]
+    async fn test_multixact_next_offset_pg17() -> Result<()> {
+        check_multixact_next_offset("test_multixact_next_offset_pg17", PgMajorVersion::PG17).await
     }
 
     #[tokio::test]

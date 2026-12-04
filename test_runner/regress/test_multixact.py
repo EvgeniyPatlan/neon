@@ -121,6 +121,7 @@ def test_multixact(neon_simple_env: NeonEnv, test_output_dir):
 @skip_on_postgres(PgVersion.V14, "the next multixid's offset is only set since 17.7")
 @skip_on_postgres(PgVersion.V15, "the next multixid's offset is only set since 17.7")
 @skip_on_postgres(PgVersion.V16, "the next multixid's offset is only set since 17.7")
+@skip_on_postgres(PgVersion.V17, "our v17 is 17.5, before the next multixid's offset is set")
 @pytest.mark.parametrize("lazy_slru_download", [False, True])
 @pytest.mark.parametrize("page_boundary", [False, True])
 def test_multixact_next_offset(
@@ -201,6 +202,7 @@ def test_multixact_next_offset(
 @skip_on_postgres(PgVersion.V14, "the next multixid's offset is only set since 17.7")
 @skip_on_postgres(PgVersion.V15, "the next multixid's offset is only set since 17.7")
 @skip_on_postgres(PgVersion.V16, "the next multixid's offset is only set since 17.7")
+@skip_on_postgres(PgVersion.V17, "our v17 is 17.5, before the next multixid's offset is set")
 @pytest.mark.parametrize("lazy_slru_download", [False, True])
 def test_multixact_out_of_order(
     neon_env_builder: NeonEnvBuilder, test_output_dir: Path, lazy_slru_download: bool

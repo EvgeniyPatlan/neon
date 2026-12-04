@@ -3159,6 +3159,18 @@ pub struct DatadirModificationStats {
     pub data_deltas: u64,
 }
 
+/// Does the compute of this major version set the next multixid's offset in
+/// RecordNewMultiXact(), and fail reading a multixid's members while it is zero?
+///
+/// Upstream that is PostgreSQL 17.7 and later. Our vendor/postgres-v17 is 17.5,
+/// which predates the change: its computes leave the entry zero and wait for it
+/// instead, so filling it in would only make the pageserver's SLRU pages differ
+/// from the compute's (test_multixact's datadir comparison). Change this to PG17
+/// when v17 moves to 17.7 or later.
+pub(crate) fn sets_next_multixact_offset(pg_version: PgMajorVersion) -> bool {
+    pg_version >= PgMajorVersion::PG18
+}
+
 /// The multixact-offsets entry of the next, not yet created, multixid.
 ///
 /// Since PostgreSQL 17.7, RecordNewMultiXact() sets the offset of the next
@@ -3186,8 +3198,8 @@ impl NextMultiXactOffset {
         pg_version: PgMajorVersion,
         checkpoint: &[u8],
     ) -> Result<Option<Self>, DeserializeError> {
-        // Our v14-v16 Postgres branches predate the change.
-        if pg_version < PgMajorVersion::PG17 {
+        // Our v14-v17 Postgres branches predate the change.
+        if !sets_next_multixact_offset(pg_version) {
             return Ok(None);
         }
         let (next_multi, next_offset) = dispatch_pgversion!(pg_version, {
@@ -3378,17 +3390,18 @@ mod tests {
         };
         let offsets = SlruKind::MultiXactOffsets;
 
-        // Not on PostgreSQL versions that predate the change
+        // Not on PostgreSQL versions that predate the change (our v17 is 17.5)
         let cp = encode(10, 100)?;
         assert!(NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG16, &cp)?.is_none());
+        assert!(NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG17, &cp)?.is_none());
 
         // Nothing to do in a cluster that hasn't created any multixids yet
         let cp = encode(pg_constants::FIRST_MULTIXACT_ID, 0)?;
-        assert!(NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG17, &cp)?.is_none());
+        assert!(NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG18, &cp)?.is_none());
 
         // Multixid 10 starts at offset 100, on the first page
         let cp = encode(10, 100)?;
-        let fixup = NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG17, &cp)?.unwrap();
+        let fixup = NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG18, &cp)?.unwrap();
         let mut page = vec![0u8; BLCKSZ as usize];
         fixup.apply(offsets, 0, 1, &mut page);
         fixup.apply(SlruKind::MultiXactMembers, 0, 0, &mut page);
@@ -3406,14 +3419,14 @@ mod tests {
         // First entry of a page in the second segment
         let next_multi = per_page * pg_constants::SLRU_PAGES_PER_SEGMENT + per_page;
         let cp = encode(next_multi, 12345)?;
-        let fixup = NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG17, &cp)?.unwrap();
+        let fixup = NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG18, &cp)?.unwrap();
         let mut page = vec![0u8; BLCKSZ as usize];
         fixup.apply(offsets, 1, 1, &mut page);
         assert_eq!(LittleEndian::read_u32(&page[0..4]), 12345);
 
         // Multixid and offset 0 are skipped over after wraparound
         let cp = encode(0, 0)?;
-        let fixup = NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG17, &cp)?.unwrap();
+        let fixup = NextMultiXactOffset::from_checkpoint(PgMajorVersion::PG18, &cp)?.unwrap();
         let mut page = vec![0u8; BLCKSZ as usize];
         fixup.apply(offsets, 0, 0, &mut page);
         assert_eq!(LittleEndian::read_u32(&page[4..8]), 1);
