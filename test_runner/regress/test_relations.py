@@ -129,3 +129,51 @@ def test_pageserver_reldir_v2(
         ]
         is not None
     )
+
+
+#
+# ALTER DATABASE ... SET TABLESPACE moves a database away and back with the same
+# relfilenumbers: the pageserver drops the database directory at the old place and
+# creates it, with the same relations, at the new one. With rel_size_v2, the dropped
+# database's relations must be marked removed too, or creating them again when the
+# database moves back finds them still there: an ingest error once the timeline has
+# migrated, a warning and stale entries while migrating.
+#
+def test_pageserver_reldir_v2_database_moved_back(neon_env_builder: NeonEnvBuilder):
+    env = neon_env_builder.init_start(initial_tenant_conf={"rel_size_v2_enabled": "true"})
+    # Neon refuses CREATE TABLESPACE outside its regression test mode
+    endpoint = env.endpoints.create_start("main", config_lines=["neon.regress_test_mode = true"])
+    endpoint.safe_psql_many(
+        [
+            "SET allow_in_place_tablespaces = on",
+            "CREATE TABLESPACE ts LOCATION ''",
+            "CREATE DATABASE movedb",
+        ]
+    )
+    endpoint.safe_psql_many(
+        [
+            "CREATE TABLE t (id int PRIMARY KEY, v text)",
+            "INSERT INTO t SELECT g, g::text FROM generate_series(1, 1000) g",
+        ],
+        dbname="movedb",
+    )
+    # The first relation creation with rel_size_v2 enabled starts the migration
+    wait_for_last_flush_lsn(env, endpoint, env.initial_tenant, env.initial_timeline)
+    ps_http = env.pageserver.http_client()
+    assert (
+        ps_http.timeline_detail(env.initial_tenant, env.initial_timeline)["rel_size_migration"]
+        != "legacy"
+    )
+    for spc in ["ts", "pg_default", "ts", "pg_default"]:
+        endpoint.safe_psql(f"ALTER DATABASE movedb SET TABLESPACE {spc}")
+    endpoint.safe_psql("INSERT INTO t VALUES (1001, 'x')", dbname="movedb")
+    wait_for_last_flush_lsn(env, endpoint, env.initial_tenant, env.initial_timeline)
+
+    # Read everything back from the pageserver
+    endpoint.stop()
+    endpoint.start()
+    assert endpoint.safe_psql("SELECT count(*), sum(id) FROM t", dbname="movedb") == [
+        (1001, 501501)
+    ]
+    assert env.pageserver.log_contains("error writing rel_size_v2 keyspace") is None
+    assert env.pageserver.log_contains("error dropping rels of a dropped database") is None
