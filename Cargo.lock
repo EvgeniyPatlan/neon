@@ -5179,6 +5179,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+ "serde_json",
  "serde_repr",
  "thiserror 1.0.69",
  "workspace_hack",

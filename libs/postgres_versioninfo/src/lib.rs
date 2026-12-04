@@ -12,6 +12,7 @@ pub enum PgMajorVersion {
     PG15 = 15,
     PG16 = 16,
     PG17 = 17,
+    PG18 = 18,
     // !!! When you add a new PgMajorVersion, don't forget to update PgMajorVersion::ALL
 }
 
@@ -26,7 +27,7 @@ impl PgVersionId {
     pub fn from_full_pg_version(version: u32) -> PgVersionId {
         match version {
             0 => PgVersionId(version), // unknown version
-            140000..180000 => PgVersionId(version),
+            140000..190000 => PgVersionId(version),
             _ => panic!("Invalid full PostgreSQL version ID {version}"),
         }
     }
@@ -71,6 +72,7 @@ impl PgMajorVersion {
             PgMajorVersion::PG15 => 15,
             PgMajorVersion::PG16 => 16,
             PgMajorVersion::PG17 => 17,
+            PgMajorVersion::PG18 => 18,
         }
     }
 
@@ -84,6 +86,7 @@ impl PgMajorVersion {
             PgMajorVersion::PG15 => "15",
             PgMajorVersion::PG16 => "16\x0A",
             PgMajorVersion::PG17 => "17\x0A",
+            PgMajorVersion::PG18 => "18\x0A",
         }
     }
 
@@ -97,6 +100,7 @@ impl PgMajorVersion {
             PgMajorVersion::PG15 => "v15",
             PgMajorVersion::PG16 => "v16",
             PgMajorVersion::PG17 => "v17",
+            PgMajorVersion::PG18 => "v18",
         }
         .to_string()
     }
@@ -107,6 +111,7 @@ impl PgMajorVersion {
         PgMajorVersion::PG15,
         PgMajorVersion::PG16,
         PgMajorVersion::PG17,
+        PgMajorVersion::PG18,
     ];
 }
 
@@ -117,6 +122,7 @@ impl Display for PgMajorVersion {
             PgMajorVersion::PG15 => "PgMajorVersion::PG15",
             PgMajorVersion::PG16 => "PgMajorVersion::PG16",
             PgMajorVersion::PG17 => "PgMajorVersion::PG17",
+            PgMajorVersion::PG18 => "PgMajorVersion::PG18",
         })
     }
 }
@@ -140,6 +146,7 @@ impl TryFrom<PgVersionId> for PgMajorVersion {
             15 => PgMajorVersion::PG15,
             16 => PgMajorVersion::PG16,
             17 => PgMajorVersion::PG17,
+            18 => PgMajorVersion::PG18,
             _ => return Err(InvalidPgVersion(value.0)),
         })
     }
@@ -169,7 +176,58 @@ impl FromStr for PgMajorVersion {
             "15" => PgMajorVersion::PG15,
             "16" => PgMajorVersion::PG16,
             "17" => PgMajorVersion::PG17,
+            "18" | "v18" => PgMajorVersion::PG18,
             _ => return Err(PgMajorVersionParseError(s.to_string())),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pg18() {
+        assert_eq!("18".parse::<PgMajorVersion>(), Ok(PgMajorVersion::PG18));
+        assert_eq!("v18".parse::<PgMajorVersion>(), Ok(PgMajorVersion::PG18));
+    }
+
+    #[test]
+    fn rejects_pg19() {
+        assert!("19".parse::<PgMajorVersion>().is_err());
+    }
+
+    #[test]
+    fn pg18_numbers_and_strings() {
+        assert_eq!(PgMajorVersion::PG18.major_version_num(), 18);
+        assert_eq!(PgMajorVersion::PG18.v_str(), "v18");
+        assert_eq!(PgMajorVersion::PG18.versionfile_string(), "18\x0A");
+        assert_eq!(PgMajorVersion::PG18.to_string(), "PgMajorVersion::PG18");
+        assert_eq!(PgVersionId::from(PgMajorVersion::PG18), PgVersionId(180000));
+        assert_eq!(
+            PgMajorVersion::try_from(PgVersionId(180007)).unwrap(),
+            PgMajorVersion::PG18
+        );
+    }
+
+    #[test]
+    fn all_ends_with_pg18() {
+        assert_eq!(PgMajorVersion::ALL.last(), Some(&PgMajorVersion::PG18));
+    }
+
+    #[test]
+    fn full_version_range() {
+        assert_eq!(PgVersionId::from_full_pg_version(180007), PgVersionId(180007));
+        assert!(std::panic::catch_unwind(|| PgVersionId::from_full_pg_version(190000)).is_err());
+    }
+
+    #[test]
+    fn serde_roundtrip_pg18() {
+        let json = serde_json::to_string(&PgMajorVersion::PG18).unwrap();
+        assert_eq!(json, "18");
+        assert_eq!(
+            serde_json::from_str::<PgMajorVersion>(&json).unwrap(),
+            PgMajorVersion::PG18
+        );
     }
 }
