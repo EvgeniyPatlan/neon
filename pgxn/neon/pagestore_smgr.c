@@ -2281,6 +2281,98 @@ neon_rel_is_remote(SMgrRelation reln)
 }
 
 /*
+ * Since v18, smgr.c holds interrupts while it calls into the storage manager:
+ * the AIO subsystem needs that once an IO has been defined, and md.c must not
+ * have the files it's using closed by interrupt processing (see smgr.c). But
+ * our callbacks that wait for the pageserver have to stay interruptible, like
+ * they were before v18: statement_timeout must be able to cancel a request
+ * that is stuck, and the communicator processes prefetch responses in
+ * interrupt processing. So these wrappers undo smgr.c's holdoff around the
+ * callbacks, leaving any holdoff of the caller (e.g. for an LWLock) in place,
+ * unless 'local' says that the callback works on local files with md.c.
+ *
+ * neon_startreadv() does the same for its remote read (see there); these
+ * wrappers cover the other callbacks that can wait for the pageserver:
+ * exists, extend, prefetch, readv (direct smgrreadv() callers) and nblocks.
+ * (ported from jclab-oss/neon#14 6951491e and 42b78557)
+ */
+#define NEON_INTERRUPTIBLE(local, call) \
+	do { \
+		if (local) \
+			call; \
+		else \
+		{ \
+			RESUME_INTERRUPTS(); \
+			call; \
+			HOLD_INTERRUPTS(); \
+		} \
+	} while (0)
+
+/* Is it a temporary or unlogged relation, which md.c stores locally? */
+static bool
+neon_rel_is_local(SMgrRelation reln)
+{
+	return reln->smgr_relpersistence == RELPERSISTENCE_TEMP ||
+		reln->smgr_relpersistence == RELPERSISTENCE_UNLOGGED;
+}
+
+/* ... or the relation that this backend builds with an unlogged build? */
+static bool
+neon_rel_is_local_or_unlogged_build(SMgrRelation reln)
+{
+	return neon_rel_is_local(reln) ||
+		(reln->smgr_relpersistence == RELPERSISTENCE_PERMANENT &&
+		 RelFileInfoEquals(unlogged_build_rel_info, InfoFromSMgrRel(reln)));
+}
+
+static bool
+neon_exists_interruptible(SMgrRelation reln, ForkNumber forknum)
+{
+	bool		result;
+
+	NEON_INTERRUPTIBLE(neon_rel_is_local(reln),
+					   result = neon_exists(reln, forknum));
+	return result;
+}
+
+static void
+neon_extend_interruptible(SMgrRelation reln, ForkNumber forknum,
+						  BlockNumber blkno, const void *buffer, bool skipFsync)
+{
+	NEON_INTERRUPTIBLE(neon_rel_is_local_or_unlogged_build(reln),
+					   neon_extend(reln, forknum, blkno, buffer, skipFsync));
+}
+
+static bool
+neon_prefetch_interruptible(SMgrRelation reln, ForkNumber forknum,
+							BlockNumber blocknum, int nblocks)
+{
+	bool		result;
+
+	NEON_INTERRUPTIBLE(neon_rel_is_local(reln),
+					   result = neon_prefetch(reln, forknum, blocknum, nblocks));
+	return result;
+}
+
+static void
+neon_readv_interruptible(SMgrRelation reln, ForkNumber forknum,
+						 BlockNumber blocknum, void **buffers, BlockNumber nblocks)
+{
+	NEON_INTERRUPTIBLE(neon_rel_is_local_or_unlogged_build(reln),
+					   neon_readv(reln, forknum, blocknum, buffers, nblocks));
+}
+
+static BlockNumber
+neon_nblocks_interruptible(SMgrRelation reln, ForkNumber forknum)
+{
+	BlockNumber result;
+
+	NEON_INTERRUPTIBLE(neon_rel_is_local_or_unlogged_build(reln),
+					   result = neon_nblocks(reln, forknum));
+	return result;
+}
+
+/*
  *	neon_maxcombine() -- largest read that neon_readv() accepts
  */
 static uint32
@@ -2501,13 +2593,25 @@ static const struct f_smgr neon_smgr =
 	.smgr_open = neon_open,
 	.smgr_close = neon_close,
 	.smgr_create = neon_create,
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_exists = neon_exists_interruptible,
+#else
 	.smgr_exists = neon_exists,
+#endif
 	.smgr_unlink = neon_unlink,
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_extend = neon_extend_interruptible,
+#else
 	.smgr_extend = neon_extend,
+#endif
 #if PG_MAJORVERSION_NUM >= 16
 	.smgr_zeroextend = neon_zeroextend,
 #endif
-#if PG_MAJORVERSION_NUM >= 17
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_prefetch = neon_prefetch_interruptible,
+	.smgr_readv = neon_readv_interruptible,
+	.smgr_writev = neon_writev,
+#elif PG_MAJORVERSION_NUM >= 17
 	.smgr_prefetch = neon_prefetch,
 	.smgr_readv = neon_readv,
 	.smgr_writev = neon_writev,
@@ -2518,7 +2622,11 @@ static const struct f_smgr neon_smgr =
 #endif
 
 	.smgr_writeback = neon_writeback,
+#if PG_MAJORVERSION_NUM >= 18
+	.smgr_nblocks = neon_nblocks_interruptible,
+#else
 	.smgr_nblocks = neon_nblocks,
+#endif
 	.smgr_truncate = neon_truncate,
 	.smgr_immedsync = neon_immedsync,
 #if PG_MAJORVERSION_NUM >= 17
