@@ -74,6 +74,7 @@
 
 #if PG_MAJORVERSION_NUM >= 18
 #include "storage/fd.h"
+#include "storage/ipc.h"
 #include "neon_aio.h"
 #endif
 
@@ -2303,7 +2304,38 @@ neon_startreadv(PgAioHandle *ioh, SMgrRelation reln, ForkNumber forknum,
 		return;
 	}
 
+	/*
+	 * smgrstartreadv() holds interrupts around the callback, so that
+	 * procsignal processing can't run smgrreleaseall() inside md.c. A remote
+	 * read can wait on the pageserver for a long time, and must stay
+	 * cancellable as it was on v17, where smgrreadv() held no interrupts. So
+	 * undo exactly that one holdoff level for the getpage request. Any
+	 * holdoff the caller has on top of it stays in force, and so does a
+	 * critical section (CHECK_FOR_INTERRUPTS() is a no-op in one).
+	 *
+	 * This is safe:
+	 * - smgrreleaseall() during the read only closes md.c files of the
+	 *   relation (neon_close() -> mdclose()); a remote relation has none,
+	 *   and the SMgrRelation itself is not freed. v17 allowed the same.
+	 * - If the read raises ERROR or FATAL (cancel, timeout, terminate,
+	 *   pageserver failure), the handle is still HANDED_OUT: nothing was
+	 *   defined, staged or submitted, and no buffer io_wref points at it.
+	 *   Abort cleanup releases it like an md.c read that fails to start:
+	 *   ResourceOwnerRelease(BEFORE_LOCKS) first runs AbortBufferIO() ->
+	 *   TerminateBufferIO(BM_IO_ERROR) for every buffer that StartBufferIO()
+	 *   registered, clearing BM_IO_IN_PROGRESS and waking waiters, then
+	 *   pgaio_io_release_resowner() reclaims the HANDED_OUT handle and clears
+	 *   handed_out_io, without running completion callbacks. On FATAL in a
+	 *   backend this runs from ShutdownPostgres() ->
+	 *   AbortOutOfAnyTransaction(), before pgaio_shutdown(); for processes
+	 *   that release their resource owner only after pgaio_shutdown() (the
+	 *   startup process), neon_aio_before_shmem_exit() releases the handle.
+	 * - errfinish() resets InterruptHoldoffCount on ERROR, so the error
+	 *   path doesn't need its own HOLD_INTERRUPTS().
+	 */
+	RESUME_INTERRUPTS();
 	neon_readv(reln, forknum, blocknum, buffers, nblocks);
+	HOLD_INTERRUPTS();
 
 	neon_aio_complete_readv_sync(ioh, reln, forknum, blocknum, buffers,
 								 nblocks);
@@ -2407,10 +2439,35 @@ neon_read_slru_segment_hook(const char *path, int64 segno)
 	return true;
 }
 
+/*
+ * Release the AIO handle neon_startreadv() was handed if the process exits
+ * while neon_readv() is in progress (FATAL from a terminate request or a
+ * pageserver failure). Backends release it earlier, when ShutdownPostgres()
+ * aborts the transaction. But auxiliary processes such as the startup
+ * process release their resource owner in an on_shmem_exit() callback,
+ * i.e. after the before_shmem_exit() callback pgaio_shutdown(), which
+ * expects no handed-out handle and clears pgaio_my_backend; the later
+ * resource owner release would then dereference it. Releasing the handle
+ * here avoids both. The buffers' BM_IO_IN_PROGRESS is still cleared by
+ * AbortBufferIO() when the resource owner is released.
+ * (Approach as in Zabaca/peat pagestore_smgr.c.)
+ */
+static void
+neon_aio_before_shmem_exit(int code, Datum arg)
+{
+	if (pgaio_my_backend != NULL && pgaio_my_backend->handed_out_io != NULL)
+		pgaio_io_release(pgaio_my_backend->handed_out_io);
+}
+
 static void
 smgr_init_neon(void)
 {
 	RegisterXactCallback(AtEOXact_neon, NULL);
+	/*
+	 * smgrinit() runs from BaseInit() after pgaio_init_backend() registered
+	 * pgaio_shutdown(), so this callback runs before it.
+	 */
+	before_shmem_exit(neon_aio_before_shmem_exit, 0);
 
 	/* md.c is smgr 0 and gets initialized by smgrinit() itself */
 	neon_init();
