@@ -113,6 +113,12 @@ impl Conf {
     }
 
     pub fn start_server(&self) -> anyhow::Result<PostgresServer> {
+        self.start_server_with_config(&REQUIRED_POSTGRES_CONFIG)
+    }
+
+    /// Starts the server with only the given `-c` settings, e.g. without the
+    /// neon library that [`REQUIRED_POSTGRES_CONFIG`] preloads.
+    pub fn start_server_with_config(&self, config: &[&str]) -> anyhow::Result<PostgresServer> {
         info!("Starting Postgres server in {:?}", self.datadir);
         let unix_socket_dir = tempdir()?; // We need a directory with a short name for Unix socket (up to 108 symbols)
         let unix_socket_dir_path = unix_socket_dir.path().to_owned();
@@ -123,7 +129,7 @@ impl Conf {
             .arg(&unix_socket_dir_path)
             .arg("-D")
             .arg(&self.datadir)
-            .args(REQUIRED_POSTGRES_CONFIG.iter().flat_map(|cfg| ["-c", cfg]))
+            .args(config.iter().flat_map(|cfg| ["-c", cfg]))
             .spawn()?;
         let server = PostgresServer {
             process: server_process,

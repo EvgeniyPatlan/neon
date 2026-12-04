@@ -262,3 +262,169 @@ pub fn test_encode_logical_message() {
     let actual = encode_logical_message("prefix", "message");
     assert_eq!(expected, actual[..]);
 }
+
+/// PG_CONTROL_VERSION and CATALOG_VERSION_NO of the vendored Postgres of this
+/// major, as defined in catalog/pg_control.h and catalog/catversion.h.
+fn expected_control_and_catalog_version() -> (u32, u32) {
+    use postgres_ffi::PgMajorVersion;
+    match MY_PGVERSION {
+        PgMajorVersion::PG14 => (1300, 202107181),
+        PgMajorVersion::PG15 => (1300, 202209061),
+        PgMajorVersion::PG16 => (1300, 202307071),
+        PgMajorVersion::PG17 => (1700, 202406281),
+        // REL_18_7: PG_CONTROL_VERSION 1800, CATALOG_VERSION_NO 202506291
+        PgMajorVersion::PG18 => (1800, 202506291),
+    }
+}
+
+fn wal_test_conf(test_name: &str) -> crate::Conf {
+    let top_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..");
+    let cfg = crate::Conf {
+        pg_version: MY_PGVERSION,
+        pg_distrib_dir: top_path.join("pg_install"),
+        datadir: top_path.join(format!("test_output/{test_name}-{PG_MAJORVERSION}")),
+    };
+    if cfg.datadir.exists() {
+        fs::remove_dir_all(&cfg.datadir).unwrap();
+    }
+    cfg
+}
+
+/// Reads the WAL of `cfg` from `lsn` up to the end of the last segment file.
+fn read_wal_from(cfg: &crate::Conf, lsn: Lsn) -> Vec<u8> {
+    let mut wal = Vec::new();
+    let mut segno = lsn.segment_number(WAL_SEGMENT_SIZE);
+    let mut offset = lsn.segment_offset(WAL_SEGMENT_SIZE);
+    loop {
+        let path = cfg.wal_dir().join(XLogFileName(1, segno, WAL_SEGMENT_SIZE));
+        if !path.exists() {
+            break;
+        }
+        wal.extend_from_slice(&fs::read(path).unwrap()[offset..]);
+        segno += 1;
+        offset = 0;
+    }
+    assert!(!wal.is_empty(), "no WAL found at {lsn}");
+    wal
+}
+
+/// Decodes the WAL records of `cfg` that start at `lsn`, until `pred` accepts one.
+fn find_wal_record(
+    cfg: &crate::Conf,
+    lsn: Lsn,
+    pred: impl Fn(&postgres_ffi::walrecord::DecodedWALRecord) -> bool,
+) -> postgres_ffi::walrecord::DecodedWALRecord {
+    use postgres_ffi::walrecord::{DecodedWALRecord, decode_wal_record};
+    let mut decoder = postgres_ffi::waldecoder::WalStreamDecoder::new(lsn, MY_PGVERSION);
+    decoder.feed_bytes(&read_wal_from(cfg, lsn));
+    while let Some((end_lsn, record)) = decoder.poll_decode().unwrap() {
+        let mut decoded = DecodedWALRecord::default();
+        decode_wal_record(record, &mut decoded, MY_PGVERSION).unwrap();
+        if pred(&decoded) {
+            return decoded;
+        }
+        info!("skipping record ending at {end_lsn}");
+    }
+    panic!("no matching WAL record after {lsn}");
+}
+
+/// Decodes the control file and the shutdown checkpoint record written by
+/// this major's initdb, and checks both against the C headers' values.
+#[test]
+pub fn test_decode_control_file_and_checkpoint_record() {
+    init_logging();
+    let cfg = wal_test_conf("test_decode_control_file_and_checkpoint_record");
+    cfg.initdb().unwrap();
+
+    let control_bytes = fs::read(cfg.datadir.join("global/pg_control")).unwrap();
+    let control = ControlFileData::decode(&control_bytes).unwrap();
+    let (control_version, catalog_version) = expected_control_and_catalog_version();
+    assert_eq!(control.pg_control_version, control_version);
+    assert_eq!(control.catalog_version_no, catalog_version);
+    assert_eq!(control.state, DBState_DB_SHUTDOWNED);
+    // encode() recomputes the CRC: a decoded file round-trips byte for byte
+    let control_size = size_of::<ControlFileData>();
+    assert_eq!(
+        control.encode()[..control_size],
+        control_bytes[..control_size]
+    );
+
+    let checkpoint_lsn = Lsn(control.checkPoint);
+    let decoded = find_wal_record(&cfg, checkpoint_lsn, |_| true);
+    assert_eq!(decoded.xl_rmid, postgres_ffi::pg_constants::RM_XLOG_ID);
+    assert_eq!(
+        decoded.xl_info & postgres_ffi::pg_constants::XLR_RMGR_INFO_MASK,
+        postgres_ffi::pg_constants::XLOG_CHECKPOINT_SHUTDOWN
+    );
+    let main_data = &decoded.record[decoded.main_data_offset..];
+    assert_eq!(main_data.len(), size_of::<CheckPoint>());
+    let checkpoint = CheckPoint::decode(main_data).unwrap();
+    assert_eq!(
+        checkpoint.encode().unwrap(),
+        control.checkPointCopy.encode().unwrap()
+    );
+    assert_eq!(checkpoint.redo, control.checkPoint);
+    assert_eq!(checkpoint.ThisTimeLineID, 1);
+}
+
+/// Commits a DROP TABLE with a replication origin set, on a real server of
+/// this major, and decodes the commit record. The origin LSN is the last
+/// field of the record, after the dropped stats items (PG15+, whose size
+/// changed in PG18) and the invalidation messages, so it only comes out
+/// right if everything before it was parsed with the right sizes.
+#[test]
+pub fn test_decode_xact_commit_with_origin() {
+    use postgres_ffi::pg_constants;
+    use postgres_ffi::walrecord::XlXactParsedRecord;
+
+    init_logging();
+    let cfg = wal_test_conf("test_decode_xact_commit_with_origin");
+    cfg.initdb().unwrap();
+    // No neon library here: this test only needs core Postgres.
+    let srv = cfg.start_server_with_config(&[]).unwrap();
+    let mut client = srv.connect_with_timeout().unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE t5_dropped(x int);
+             INSERT INTO t5_dropped VALUES (1);
+             SELECT pg_replication_origin_create('t5_origin');
+             SELECT pg_replication_origin_session_setup('t5_origin');",
+        )
+        .unwrap();
+    let start_lsn: postgres::types::PgLsn = client
+        .query_one("SELECT pg_current_wal_insert_lsn()", &[])
+        .unwrap()
+        .get(0);
+    client
+        .batch_execute(
+            "BEGIN;
+             SELECT pg_replication_origin_xact_setup('0/12345678', now());
+             DROP TABLE t5_dropped;
+             COMMIT;",
+        )
+        .unwrap();
+    drop(client);
+    srv.kill();
+
+    let decoded = find_wal_record(&cfg, Lsn(u64::from(start_lsn)), |d| {
+        d.xl_rmid == pg_constants::RM_XACT_ID
+            && d.xl_info & pg_constants::XLOG_XACT_OPMASK == pg_constants::XLOG_XACT_COMMIT
+    });
+    let mut buf = decoded.record.slice(decoded.main_data_offset..);
+    let parsed =
+        XlXactParsedRecord::decode(&mut buf, decoded.xl_xid, decoded.xl_info, MY_PGVERSION);
+    assert_eq!(parsed.xnodes.len(), 1, "the dropped table's relfilenode");
+    assert_ne!(parsed.xinfo & pg_constants::XACT_XINFO_HAS_ORIGIN, 0);
+    if MY_PGVERSION >= postgres_ffi::PgMajorVersion::PG15 {
+        assert_ne!(
+            parsed.xinfo & postgres_ffi::v15::bindings::XACT_XINFO_HAS_DROPPED_STATS,
+            0
+        );
+    }
+    assert_eq!(parsed.origin_lsn, Lsn(0x12345678));
+    // Only xl_xact_origin.origin_timestamp is left: the parser skips it.
+    assert_eq!(buf.len(), 8, "commit record parsed up to origin_timestamp");
+}
