@@ -13,8 +13,7 @@ use pageserver_api::reltag::{RelTag, SlruKind};
 use postgres_ffi::relfile_utils::*;
 use postgres_ffi::waldecoder::WalStreamDecoder;
 use postgres_ffi::{
-    BLCKSZ, ControlFileData, DBState_DB_SHUTDOWNED, Oid, WAL_SEGMENT_SIZE, XLogFileName,
-    pg_constants,
+    BLCKSZ, Oid, PgMajorVersion, WAL_SEGMENT_SIZE, XLogFileName, dispatch_pgversion, pg_constants,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_tar::Archive;
@@ -29,16 +28,46 @@ use crate::pgdatadir_mapping::*;
 use crate::tenant::Timeline;
 use crate::walingest::{WalIngest, WalIngestErrorKind};
 
+/// The parts of a pg_control file that the import needs.
+///
+/// ControlFileData is version-specific (17 added CheckPoint.wal_level, 18
+/// added default_char_signedness, which moves crc), so it is decoded with the
+/// timeline's Postgres major.
+pub struct ControlFileInfo {
+    /// ControlFileData.state == DB_SHUTDOWNED
+    pub shut_down_cleanly: bool,
+    /// ControlFileData.checkPoint
+    pub checkpoint_lsn: Lsn,
+    /// ControlFileData.checkPointCopy.redo
+    pub checkpoint_redo: Lsn,
+    /// ControlFileData.checkPointCopy, encoded as this major's CheckPoint
+    pub checkpoint_buf: Bytes,
+}
+
+impl ControlFileInfo {
+    pub fn decode(buf: &[u8], pg_version: PgMajorVersion) -> Result<Self> {
+        dispatch_pgversion!(pg_version, {
+            let cf = pgv::ControlFileData::decode(buf)?;
+            Ok(ControlFileInfo {
+                shut_down_cleanly: cf.state == pgv::bindings::DBState_DB_SHUTDOWNED,
+                checkpoint_lsn: Lsn(cf.checkPoint),
+                checkpoint_redo: Lsn(cf.checkPointCopy.redo),
+                checkpoint_buf: cf.checkPointCopy.encode()?,
+            })
+        })
+    }
+}
+
 // Returns checkpoint LSN from controlfile
-pub fn get_lsn_from_controlfile(path: &Utf8Path) -> Result<Lsn> {
+pub fn get_lsn_from_controlfile(path: &Utf8Path, pg_version: PgMajorVersion) -> Result<Lsn> {
     // Read control file to extract the LSN
     let controlfile_path = path.join("global").join("pg_control");
     let controlfile_buf = std::fs::read(&controlfile_path)
         .with_context(|| format!("reading controlfile: {controlfile_path}"))?;
-    let controlfile = ControlFileData::decode(&controlfile_buf)?;
-    let lsn = controlfile.checkPoint;
+    let controlfile = ControlFileInfo::decode(&controlfile_buf, pg_version)
+        .with_context(|| format!("decoding controlfile: {controlfile_path}"))?;
 
-    Ok(Lsn(lsn))
+    Ok(controlfile.checkpoint_lsn)
 }
 
 ///
@@ -53,7 +82,7 @@ pub async fn import_timeline_from_postgres_datadir(
     pgdata_lsn: Lsn,
     ctx: &RequestContext,
 ) -> Result<()> {
-    let mut pg_control: Option<ControlFileData> = None;
+    let mut pg_control: Option<ControlFileInfo> = None;
 
     // TODO this shoud be start_lsn, which is not necessarily equal to end_lsn (aka lsn)
     // Then fishing out pg_control would be unnecessary
@@ -88,11 +117,11 @@ pub async fn import_timeline_from_postgres_datadir(
     // We expect the Postgres server to be shut down cleanly.
     let pg_control = pg_control.context("pg_control file not found")?;
     ensure!(
-        pg_control.state == DBState_DB_SHUTDOWNED,
+        pg_control.shut_down_cleanly,
         "Postgres cluster was not shut down cleanly"
     );
     ensure!(
-        pg_control.checkPointCopy.redo == pgdata_lsn.0,
+        pg_control.checkpoint_redo == pgdata_lsn,
         "unexpected checkpoint REDO pointer"
     );
 
@@ -102,7 +131,7 @@ pub async fn import_timeline_from_postgres_datadir(
     import_wal(
         &pgdata_path.join("pg_wal"),
         tline,
-        Lsn(pg_control.checkPointCopy.redo),
+        pg_control.checkpoint_redo,
         pgdata_lsn,
         ctx,
     )
@@ -360,7 +389,7 @@ pub async fn import_basebackup_from_tar(
     let mut modification = tline.begin_modification_for_import(base_lsn);
     modification.init_empty()?;
 
-    let mut pg_control: Option<ControlFileData> = None;
+    let mut pg_control: Option<ControlFileInfo> = None;
 
     // Import base
     let mut entries = Archive::new(reader).entries()?;
@@ -507,7 +536,7 @@ async fn import_file(
     reader: &mut (impl AsyncRead + Send + Sync + Unpin),
     len: usize,
     ctx: &RequestContext,
-) -> Result<Option<ControlFileData>> {
+) -> Result<Option<ControlFileInfo>> {
     let file_name = match file_path.file_name() {
         Some(name) => name.to_string_lossy(),
         None => return Ok(None),
@@ -528,9 +557,9 @@ async fn import_file(
                 let bytes = read_all_bytes(reader).await?;
 
                 // Extract the checkpoint record and import it separately.
-                let pg_control = ControlFileData::decode(&bytes[..])?;
-                let checkpoint_bytes = pg_control.checkPointCopy.encode()?;
-                modification.put_checkpoint(checkpoint_bytes)?;
+                let pg_control =
+                    ControlFileInfo::decode(&bytes[..], modification.tline.pg_version)?;
+                modification.put_checkpoint(pg_control.checkpoint_buf.clone())?;
                 debug!("imported control file");
 
                 // Import it as ControlFile
@@ -601,7 +630,7 @@ async fn import_file(
     } else if file_path.starts_with("pg_twophase") {
         let bytes = read_all_bytes(reader).await?;
 
-        // In PostgreSQL v17, this is a 64-bit FullTransactionid. In previous versions,
+        // In PostgreSQL v17 and later, this is a 64-bit FullTransactionid. In previous versions,
         // it's a 32-bit TransactionId, which fits in u64 anyway.
         let xid = u64::from_str_radix(file_name.as_ref(), 16)?;
         modification

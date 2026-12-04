@@ -149,6 +149,8 @@ pub struct DecodedBkpBlock {
     //in_use: bool,
 
     /* Identify the block this refers to */
+    /// Block id the record registered the block with (0..=XLR_MAX_BLOCK_ID).
+    pub block_id: u8,
     pub rnode_spcnode: u32,
     pub rnode_dbnode: u32,
     pub rnode_relnode: u32,
@@ -312,6 +314,7 @@ pub fn decode_wal_record(
             0..=pg_constants::XLR_MAX_BLOCK_ID => {
                 /* XLogRecordBlockHeader */
                 let mut blk = DecodedBkpBlock::new();
+                blk.block_id = block_id;
 
                 if block_id <= max_block_id {
                     // TODO

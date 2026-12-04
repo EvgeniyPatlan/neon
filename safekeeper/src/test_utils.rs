@@ -1,8 +1,10 @@
 use std::ffi::CStr;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use camino_tempfile::Utf8TempDir;
-use postgres_ffi::v17::wal_generator::{LogicalMessageGenerator, WalGenerator};
+use postgres_ffi::{PgMajorVersion, dispatch_pgversion};
+use postgres_versioninfo::PgVersionId;
 use safekeeper_api::membership::SafekeeperGeneration as Generation;
 use tokio::fs::create_dir_all;
 use utils::id::{NodeId, TenantTimelineId};
@@ -27,14 +29,27 @@ pub struct Env {
     pub fsync: bool,
     /// Benchmark directory. Deleted when dropped.
     pub tempdir: Utf8TempDir,
+    /// Postgres major of the timelines and of the WAL written to them.
+    pub pg_version: PgMajorVersion,
 }
 
 impl Env {
     /// Creates a new test or benchmarking environment in a temporary directory. fsync controls whether to
     /// enable fsyncing.
     pub fn new(fsync: bool) -> anyhow::Result<Self> {
+        // PG17 by default; the WAL path is version-generic apart from the
+        // page magic, and PG18 is covered through with_pg_version().
+        Self::with_pg_version(fsync, PgMajorVersion::PG17)
+    }
+
+    /// Like [`Env::new`], for timelines of the given Postgres major.
+    pub fn with_pg_version(fsync: bool, pg_version: PgMajorVersion) -> anyhow::Result<Self> {
         let tempdir = camino_tempfile::tempdir()?;
-        Ok(Self { fsync, tempdir })
+        Ok(Self {
+            fsync,
+            tempdir,
+            pg_version,
+        })
     }
 
     /// Constructs a Safekeeper config for the given node ID.
@@ -66,6 +81,7 @@ impl Env {
         let mut pstate = TimelinePersistentState::empty();
         pstate.tenant_id = ttid.tenant_id;
         pstate.timeline_id = ttid.timeline_id;
+        pstate.server.pg_version = PgVersionId::from(self.pg_version);
 
         let wal = wal_storage::PhysicalStorage::new(&ttid, &timeline_dir, &pstate, conf.no_sync)?;
         let ctrl =
@@ -143,8 +159,15 @@ impl Env {
         assert!(msg_size >= prefixlen);
         let message = vec![0; msg_size - prefixlen];
 
-        let walgen =
-            &mut WalGenerator::new(LogicalMessageGenerator::new(prefix, &message), start_lsn);
+        // WAL in the timeline's Postgres major: the page magic differs.
+        let pg_version = PgMajorVersion::try_from(tli.get_state().await.1.server.pg_version)?;
+        let mut walgen: Box<dyn Iterator<Item = (Lsn, Bytes)> + Send> =
+            dispatch_pgversion!(pg_version, {
+                Box::new(pgv::wal_generator::WalGenerator::new(
+                    pgv::wal_generator::LogicalMessageGenerator::new(prefix, &message),
+                    start_lsn,
+                ))
+            });
         for _ in 0..msg_count {
             let (lsn, record) = walgen.next().unwrap();
             if let Some(ref mut lsns) = next_record_lsns {

@@ -2176,4 +2176,35 @@ mod tests {
 
         assert_eq!(patched, expected);
     }
+
+    /// Timeline creation requests carry the Postgres major as a number.
+    #[test]
+    fn timeline_create_request_pg_version() {
+        for (num, expected) in [
+            (14, PgMajorVersion::PG14),
+            (15, PgMajorVersion::PG15),
+            (16, PgMajorVersion::PG16),
+            (17, PgMajorVersion::PG17),
+            (18, PgMajorVersion::PG18),
+        ] {
+            let req: TimelineCreateRequest = serde_json::from_value(json!({
+                "new_timeline_id": "11223344556677881122334455667788",
+                "pg_version": num,
+            }))
+            .unwrap();
+            match req.mode {
+                TimelineCreateRequestMode::Bootstrap { pg_version, .. } => {
+                    assert_eq!(pg_version, Some(expected))
+                }
+                _ => panic!("expected bootstrap mode for {num}"),
+            }
+            let back = serde_json::to_value(&req).unwrap();
+            assert_eq!(back["pg_version"], json!(num));
+        }
+        let bad: Result<TimelineCreateRequest, _> = serde_json::from_value(json!({
+            "new_timeline_id": "11223344556677881122334455667788",
+            "pg_version": 19,
+        }));
+        assert!(bad.is_err(), "19 is not a supported major");
+    }
 }

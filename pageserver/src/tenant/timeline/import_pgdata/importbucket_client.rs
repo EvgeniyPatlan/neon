@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use bytes::Bytes;
-use postgres_ffi::{ControlFileData, PgMajorVersion};
+use postgres_ffi::{PgMajorVersion, dispatch_pgversion};
 use remote_storage::{
     Download, DownloadError, DownloadKind, DownloadOpts, GenericRemoteStorage, Listing,
     ListingObject, RemotePath, RemoteStorageConfig,
@@ -246,45 +246,109 @@ impl RemoteStorageWrapper {
 }
 
 pub struct ControlFile {
-    control_file_data: ControlFileData,
+    pg_version: PgMajorVersion,
+    /// ControlFileData.checkPoint: the location of the last checkpoint record.
+    checkpoint_lsn: Lsn,
+    /// ControlFileData.checkPointCopy, encoded as this major's CheckPoint.
+    checkpoint_buf: Bytes,
     control_file_buf: Bytes,
 }
 
 impl ControlFile {
     pub(crate) fn new(control_file_buf: Bytes) -> Result<Self, anyhow::Error> {
-        // XXX ControlFileData is version-specific, we're always using v14 here. v17 had changes.
-        let control_file_data = ControlFileData::decode(&control_file_buf)?;
-        let control_file = ControlFile {
-            control_file_data,
+        // ControlFileData is version-specific (17 added CheckPoint.wal_level,
+        // 18 added default_char_signedness, which moves crc), so find the
+        // version first. system_identifier (u64), pg_control_version (u32) and
+        // catalog_version_no (u32) start every version's ControlFileData.
+        let catversion_bytes = control_file_buf
+            .get(12..16)
+            .context("control file is too short")?;
+        let catversion = u32::from_ne_bytes(catversion_bytes.try_into()?);
+        let pg_version = pg_version_of_catversion(catversion)?;
+
+        let (checkpoint_lsn, checkpoint_buf) = dispatch_pgversion!(pg_version, {
+            let data = pgv::ControlFileData::decode(&control_file_buf)?;
+            (Lsn(data.checkPoint), data.checkPointCopy.encode()?)
+        });
+        Ok(ControlFile {
+            pg_version,
+            checkpoint_lsn,
+            checkpoint_buf,
             control_file_buf,
-        };
-        control_file.try_pg_version()?; // so that we can offer infallible pg_version()
-        Ok(control_file)
+        })
     }
     pub(crate) fn base_lsn(&self) -> Lsn {
-        Lsn(self.control_file_data.checkPoint).align()
+        self.checkpoint_lsn.align()
     }
     pub(crate) fn pg_version(&self) -> PgMajorVersion {
-        self.try_pg_version()
-            .expect("prepare() checks that try_pg_version doesn't error")
+        self.pg_version
     }
-    pub(crate) fn control_file_data(&self) -> &ControlFileData {
-        &self.control_file_data
+    /// The checkpoint to store at CHECKPOINT_KEY.
+    pub(crate) fn checkpoint_buf(&self) -> &Bytes {
+        &self.checkpoint_buf
     }
     pub(crate) fn control_file_buf(&self) -> &Bytes {
         &self.control_file_buf
     }
+}
 
-    fn try_pg_version(&self) -> anyhow::Result<PgMajorVersion> {
-        Ok(match self.control_file_data.catalog_version_no {
-            // thesea are from catversion.h
-            202107181 => PgMajorVersion::PG14,
-            202209061 => PgMajorVersion::PG15,
-            202307071 => PgMajorVersion::PG16,
-            202406281 => PgMajorVersion::PG17,
-            catversion => {
-                anyhow::bail!("unrecognized catalog version {catversion}")
-            }
-        })
+fn pg_version_of_catversion(catversion: u32) -> anyhow::Result<PgMajorVersion> {
+    Ok(match catversion {
+        // these are from catversion.h
+        202107181 => PgMajorVersion::PG14,
+        202209061 => PgMajorVersion::PG15,
+        202307071 => PgMajorVersion::PG16,
+        202406281 => PgMajorVersion::PG17,
+        202506291 => PgMajorVersion::PG18,
+        catversion => {
+            anyhow::bail!("unrecognized catalog version {catversion}")
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use postgres_ffi::{PgMajorVersion, dispatch_pgversion};
+    use utils::lsn::Lsn;
+
+    use super::ControlFile;
+
+    /// A pg_control of every major must give its version, the checkpoint
+    /// location and that version's encoding of the checkpoint. ControlFileData
+    /// is version-specific: 18 added default_char_signedness, which moves crc.
+    #[test]
+    fn control_file_of_every_version() {
+        for (pg_version, catversion) in [
+            (PgMajorVersion::PG14, 202107181),
+            (PgMajorVersion::PG15, 202209061),
+            (PgMajorVersion::PG16, 202307071),
+            (PgMajorVersion::PG17, 202406281),
+            (PgMajorVersion::PG18, 202506291),
+        ] {
+            let (buf, checkpoint_buf) = dispatch_pgversion!(pg_version, {
+                let cf = pgv::ControlFileData {
+                    system_identifier: 7,
+                    catalog_version_no: catversion,
+                    checkPoint: 0x0123_4568,
+                    checkPointCopy: pgv::CheckPoint {
+                        redo: 0x0123_4500,
+                        nextOid: 16400,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                (cf.encode(), cf.checkPointCopy.encode().unwrap())
+            });
+            let control_file =
+                ControlFile::new(buf.clone()).unwrap_or_else(|e| panic!("{pg_version}: {e:#}"));
+            assert_eq!(control_file.pg_version(), pg_version);
+            assert_eq!(control_file.base_lsn(), Lsn(0x0123_4568));
+            assert_eq!(
+                control_file.checkpoint_buf(),
+                &checkpoint_buf,
+                "{pg_version}"
+            );
+            assert_eq!(control_file.control_file_buf(), &buf);
+        }
     }
 }

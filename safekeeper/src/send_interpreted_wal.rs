@@ -762,15 +762,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_interpreted_wal_reader_fanout() {
+        interpreted_wal_reader_fanout(PgMajorVersion::PG17).await;
+    }
+
+    #[tokio::test]
+    async fn test_interpreted_wal_reader_fanout_pg18() {
+        interpreted_wal_reader_fanout(PgMajorVersion::PG18).await;
+    }
+
+    async fn interpreted_wal_reader_fanout(pg_version: PgMajorVersion) {
         let _ = env_logger::builder().is_test(true).try_init();
 
         const SIZE: usize = 8 * 1024;
         const MSG_COUNT: usize = 200;
-        const PG_VERSION: PgMajorVersion = PgMajorVersion::PG17;
         const SHARD_COUNT: u8 = 2;
 
         let start_lsn = Lsn::from_str("0/149FD18").unwrap();
-        let env = Env::new(true).unwrap();
+        let env = Env::with_pg_version(true, pg_version).unwrap();
         let tli = env
             .make_timeline(NodeId(1), TenantTimelineId::generate(), start_lsn)
             .await
@@ -822,7 +830,7 @@ mod tests {
             start_lsn,
             shard_0_tx,
             shard_0,
-            PG_VERSION,
+            pg_version,
             &Some("pageserver".to_string()),
         );
 
@@ -902,6 +910,8 @@ mod tests {
 
         const SIZE: usize = 8 * 1024;
         const MSG_COUNT: usize = 200;
+        // Shard attach/detach and reader restarts do not depend on the
+        // Postgres major; the PG18 WAL path is covered by the fanout test.
         const PG_VERSION: PgMajorVersion = PgMajorVersion::PG17;
         const SHARD_COUNT: u8 = 2;
 
@@ -1048,6 +1058,8 @@ mod tests {
 
         const SIZE: usize = 64 * 1024;
         const MSG_COUNT: usize = 10;
+        // Shard attach/detach and reader restarts do not depend on the
+        // Postgres major; the PG18 WAL path is covered by the fanout test.
         const PG_VERSION: PgMajorVersion = PgMajorVersion::PG17;
         const SHARD_COUNT: u8 = 2;
         const WAL_READER_BATCH_SIZE: usize = 8192;
@@ -1165,6 +1177,8 @@ mod tests {
 
         const SIZE: usize = 8 * 1024;
         const MSG_COUNT: usize = 10;
+        // Shard attach/detach and reader restarts do not depend on the
+        // Postgres major; the PG18 WAL path is covered by the fanout test.
         const PG_VERSION: PgMajorVersion = PgMajorVersion::PG17;
 
         let start_lsn = Lsn::from_str("0/149FD18").unwrap();

@@ -1206,17 +1206,31 @@ impl WalIngest {
         let RawXlogRecord { info, lsn, mut buf } = raw_record;
         let pg_version = modification.tline.pg_version;
 
+        // CheckPoint.wal_level exists since 17. xl_parameter_change and
+        // xl_end_of_recovery are unchanged in 18.
         if info == pg_constants::XLOG_PARAMETER_CHANGE {
-            if let CheckPoint::V17(cp) = &mut self.checkpoint {
-                let rec = v17::XlParameterChange::decode(&mut buf);
-                cp.wal_level = rec.wal_level;
-                self.checkpoint_modified = true;
+            match &mut self.checkpoint {
+                CheckPoint::V17(cp) => {
+                    cp.wal_level = v17::XlParameterChange::decode(&mut buf).wal_level;
+                    self.checkpoint_modified = true;
+                }
+                CheckPoint::V18(cp) => {
+                    cp.wal_level = v18::XlParameterChange::decode(&mut buf).wal_level;
+                    self.checkpoint_modified = true;
+                }
+                CheckPoint::V14(_) | CheckPoint::V15(_) | CheckPoint::V16(_) => {}
             }
         } else if info == pg_constants::XLOG_END_OF_RECOVERY {
-            if let CheckPoint::V17(cp) = &mut self.checkpoint {
-                let rec = v17::XlEndOfRecovery::decode(&mut buf);
-                cp.wal_level = rec.wal_level;
-                self.checkpoint_modified = true;
+            match &mut self.checkpoint {
+                CheckPoint::V17(cp) => {
+                    cp.wal_level = v17::XlEndOfRecovery::decode(&mut buf).wal_level;
+                    self.checkpoint_modified = true;
+                }
+                CheckPoint::V18(cp) => {
+                    cp.wal_level = v18::XlEndOfRecovery::decode(&mut buf).wal_level;
+                    self.checkpoint_modified = true;
+                }
+                CheckPoint::V14(_) | CheckPoint::V15(_) | CheckPoint::V16(_) => {}
             }
         }
 
@@ -1481,7 +1495,7 @@ impl WalIngest {
                 use utils::rate_limit::RateLimit;
 
                 struct RateLimitPerPgVersion {
-                    rate_limiters: [Lazy<Mutex<RateLimit>>; 4],
+                    rate_limiters: [Lazy<Mutex<RateLimit>>; 5],
                 }
 
                 impl RateLimitPerPgVersion {
@@ -1489,7 +1503,7 @@ impl WalIngest {
                         Self {
                             rate_limiters: [const {
                                 Lazy::new(|| Mutex::new(RateLimit::new(Duration::from_secs(30))))
-                            }; 4],
+                            }; 5],
                         }
                     }
 
@@ -1498,7 +1512,7 @@ impl WalIngest {
                         pg_version: PgMajorVersion,
                     ) -> Option<&Lazy<Mutex<RateLimit>>> {
                         const MIN_PG_VERSION: u32 = PgMajorVersion::PG14.major_version_num();
-                        const MAX_PG_VERSION: u32 = PgMajorVersion::PG17.major_version_num();
+                        const MAX_PG_VERSION: u32 = PgMajorVersion::PG18.major_version_num();
                         let pg_version = pg_version.major_version_num();
 
                         if pg_version < MIN_PG_VERSION || pg_version > MAX_PG_VERSION {
@@ -1623,7 +1637,9 @@ async fn get_relsize(
 #[allow(clippy::bool_assert_comparison)]
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
     use anyhow::Result;
+    use bytes::{BufMut, BytesMut};
     use postgres_ffi::PgMajorVersion;
     use postgres_ffi::RELSEG_SIZE;
 
@@ -2437,5 +2453,297 @@ mod tests {
 
         let duration = started_at.elapsed();
         println!("done in {duration:?}");
+    }
+
+    /// Ingest real v18 WAL written by the Neon fork's postgres, from a
+    /// bootstrapped timeline. Test data: test_data/pg18_wal_from_neon_fork,
+    /// made by its generate.sh. The workload has RM_NEON heap records that
+    /// clear VM bits, VACUUM FREEZE, a multixact, DROP TABLE (commit with
+    /// dropped stats, 16-byte items in 18), PREPARE / COMMIT PREPARED of a DROP
+    /// TABLE, CREATE DATABASE with both strategies, DROP DATABASE,
+    /// XLOG_PARAMETER_CHANGE and checkpoints. The expected values come from
+    /// the server (generate.sh writes them to expected.txt).
+    #[tokio::test]
+    async fn test_ingest_real_wal_pg18() -> Result<()> {
+        use postgres_ffi::WAL_SEGMENT_SIZE;
+        use postgres_ffi::waldecoder::WalStreamDecoder;
+
+        let pg_version = PgMajorVersion::PG18;
+        let path = "test_data/pg18_wal_from_neon_fork";
+        // End of the server's shutdown checkpoint record (pg_waldump).
+        let end_lsn = Lsn::from_hex("1EA2E70").unwrap();
+        // Table t: relfilenode 16384 in database "postgres" (5), 36 blocks.
+        let rel_t = RelTag {
+            spcnode: 1663,
+            dbnode: 5,
+            relnode: 16384,
+            forknum: MAIN_FORKNUM,
+        };
+
+        let harness = TenantHarness::create("test_ingest_real_wal_pg18").await?;
+        let (tenant, ctx) = harness.load().await;
+        let remote_initdb_path =
+            remote_initdb_archive_path(&tenant.tenant_shard_id().tenant_id, &TIMELINE_ID);
+        let initdb_path = harness.remote_fs_dir.join(remote_initdb_path.get_path());
+        std::fs::create_dir_all(initdb_path.parent().unwrap())?;
+        std::fs::copy(format!("{path}/{INITDB_PATH}"), initdb_path)?;
+        let tline = tenant
+            .bootstrap_timeline_test(TIMELINE_ID, pg_version, Some(TIMELINE_ID), &ctx)
+            .await?;
+
+        let bytes = {
+            use async_compression::tokio::bufread::ZstdDecoder;
+            let file =
+                tokio::fs::File::open(format!("{path}/000000010000000000000001.zst")).await?;
+            let mut reader =
+                tokio::io::BufReader::new(ZstdDecoder::new(tokio::io::BufReader::new(file)));
+            let mut buffer = Vec::new();
+            tokio::io::copy_buf(&mut reader, &mut buffer).await?;
+            buffer
+        };
+
+        let startpoint = tline.get_last_record_lsn();
+        let mut decoder = WalStreamDecoder::new(startpoint, pg_version);
+        let mut walingest = WalIngest::new(tline.as_ref(), startpoint, &ctx).await?;
+        let shard = *tline.get_shard_identity();
+        let mut last_lsn = startpoint;
+        let mut clear_vm_bits = 0;
+        let mut commits_with_dropped_stats = 0;
+        let mut parameter_changes = 0;
+        decoder.feed_bytes(&bytes[startpoint.segment_offset(WAL_SEGMENT_SIZE)..]);
+        while let Some((lsn, recdata)) = decoder.poll_decode()? {
+            let interpreted =
+                InterpretedWalRecord::from_bytes_filtered(recdata, &[shard], lsn, pg_version)?
+                    .remove(&shard)
+                    .unwrap();
+            match &interpreted.metadata_record {
+                Some(MetadataRecord::Neonrmgr(NeonrmgrRecord::ClearVmBits(_))) => {
+                    clear_vm_bits += 1
+                }
+                Some(MetadataRecord::Xact(
+                    XactRecord::Commit(c) | XactRecord::CommitPrepared(c),
+                )) if c.parsed.xinfo
+                    & postgres_ffi::v18::bindings::XACT_XINFO_HAS_DROPPED_STATS
+                    != 0 =>
+                {
+                    commits_with_dropped_stats += 1
+                }
+                Some(MetadataRecord::Xlog(XlogRecord::Raw(r)))
+                    if r.info == pg_constants::XLOG_PARAMETER_CHANGE =>
+                {
+                    parameter_changes += 1
+                }
+                _ => {}
+            }
+            let mut modification = tline.begin_modification(lsn);
+            walingest
+                .ingest_record(interpreted, &mut modification, &ctx)
+                .await
+                .map_err(|e| anyhow::anyhow!("ingest at {lsn}: {:?}", e.kind))?;
+            modification.commit(&ctx).await?;
+            last_lsn = lsn;
+            if lsn >= end_lsn {
+                break;
+            }
+        }
+        assert_eq!(last_lsn, end_lsn, "decoded up to the shutdown checkpoint");
+        assert!(
+            clear_vm_bits > 0,
+            "UPDATE/DELETE after VACUUM FREEZE clear VM bits"
+        );
+        assert!(
+            commits_with_dropped_stats >= 2,
+            "DROP TABLE and COMMIT PREPARED"
+        );
+        assert_eq!(parameter_changes, 1);
+        assert!(matches!(&walingest.checkpoint, CheckPoint::V18(_)));
+        assert_eq!(checkpoint_wal_level(&walingest.checkpoint), 1, "replica");
+
+        assert_eq!(
+            tline
+                .get_rel_size(rel_t, Version::at(end_lsn), &ctx)
+                .await?,
+            36
+        );
+        let dbs = tline.list_dbdirs(end_lsn, &ctx).await?;
+        assert!(dbs.contains_key(&(1663, 16398)), "db_wal_log");
+        assert!(dbs.contains_key(&(1663, 16399)), "db_file_copy");
+        assert!(!dbs.contains_key(&(1663, 16400)), "db_dropped");
+        // Prepared and then committed: the twophase file is gone. This needs
+        // the right twophase xid from the COMMIT PREPARED record, which
+        // follows its 16-byte dropped-stats item.
+        assert!(tline.list_twophase_files(end_lsn, &ctx).await?.is_empty());
+        Ok(())
+    }
+
+    /// XLOG_PARAMETER_CHANGE and XLOG_END_OF_RECOVERY carry wal_level, which
+    /// the persisted checkpoint has had since v17 (CheckPoint.wal_level).
+    #[tokio::test]
+    async fn test_wal_level_records_update_checkpoint() -> Result<()> {
+        for pg_version in [PgMajorVersion::PG17, PgMajorVersion::PG18] {
+            let (tenant, ctx) = TenantHarness::create(leak(format!(
+                "test_wal_level_records_update_checkpoint_{pg_version}"
+            )))
+            .await?
+            .load()
+            .await;
+            let tline = tenant
+                .create_test_timeline(TIMELINE_ID, Lsn(8), pg_version, &ctx)
+                .await?;
+            let mut walingest = init_walingest_test(&tline, &ctx).await?;
+
+            // xl_parameter_change: max_connections, max_worker_processes,
+            // max_wal_senders, max_prepared_xacts, max_locks_per_xact,
+            // wal_level, wal_log_hints, track_commit_timestamp, padding
+            let mut rec = BytesMut::new();
+            for v in [100i32, 8, 10, 0, 64, 2] {
+                rec.put_i32_le(v);
+            }
+            rec.put_slice(&[0, 0, 0, 0]);
+            let mut m = tline.begin_modification(Lsn(0x20));
+            walingest
+                .ingest_raw_xlog_record(
+                    RawXlogRecord {
+                        info: pg_constants::XLOG_PARAMETER_CHANGE,
+                        lsn: Lsn(0x20),
+                        buf: rec.freeze(),
+                    },
+                    &mut m,
+                    &ctx,
+                )
+                .await?;
+            m.commit(&ctx).await?;
+            assert!(walingest.checkpoint_modified, "{pg_version}");
+            assert_eq!(
+                checkpoint_wal_level(&walingest.checkpoint),
+                2,
+                "{pg_version}"
+            );
+
+            // xl_end_of_recovery: end_time, ThisTimeLineID, PrevTimeLineID, wal_level
+            let mut rec = BytesMut::new();
+            rec.put_i64_le(0);
+            rec.put_u32_le(1);
+            rec.put_u32_le(1);
+            rec.put_i32_le(1);
+            let mut m = tline.begin_modification(Lsn(0x30));
+            walingest
+                .ingest_raw_xlog_record(
+                    RawXlogRecord {
+                        info: pg_constants::XLOG_END_OF_RECOVERY,
+                        lsn: Lsn(0x30),
+                        buf: rec.freeze(),
+                    },
+                    &mut m,
+                    &ctx,
+                )
+                .await?;
+            m.commit(&ctx).await?;
+            assert_eq!(
+                checkpoint_wal_level(&walingest.checkpoint),
+                1,
+                "{pg_version}"
+            );
+        }
+        Ok(())
+    }
+
+    /// TenantHarness::create wants a &'static str test name.
+    fn leak(name: String) -> &'static str {
+        Box::leak(name.into_boxed_str())
+    }
+
+    fn checkpoint_wal_level(cp: &CheckPoint) -> i32 {
+        match cp {
+            CheckPoint::V17(cp) => cp.wal_level,
+            CheckPoint::V18(cp) => cp.wal_level,
+            _ => panic!("CheckPoint has no wal_level before v17"),
+        }
+    }
+
+    /// Bootstrap a timeline from a real initdb of every supported major,
+    /// then take a basebackup and check its pg_control.
+    #[tokio::test]
+    async fn test_bootstrap_and_basebackup_all_versions() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        for pg_version in PgMajorVersion::ALL.iter().copied() {
+            let harness =
+                TenantHarness::create(leak(format!("test_bootstrap_and_basebackup_{pg_version}")))
+                    .await?;
+            let (tenant, ctx) = harness.load().await;
+            let tline = tenant
+                .bootstrap_timeline_test(TIMELINE_ID, pg_version, None, &ctx)
+                .await
+                .with_context(|| format!("bootstrap {pg_version}"))?;
+            assert_eq!(tline.pg_version, pg_version);
+
+            // The persisted checkpoint decodes as this version's CheckPoint.
+            let lsn = tline.get_last_record_lsn();
+            let walingest = WalIngest::new(tline.as_ref(), lsn, &ctx).await?;
+            assert_eq!(walingest.checkpoint.pg_version(), pg_version);
+
+            let mut tarball = Vec::new();
+            crate::basebackup::send_basebackup_tarball(
+                &mut tarball,
+                &tline,
+                Some(lsn),
+                None,
+                false,
+                false,
+                None,
+                &ctx,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("basebackup {pg_version}: {e:?}"))?;
+
+            let mut entries = tokio_tar::Archive::new(&tarball[..]).entries()?;
+            let mut pg_control = None;
+            let mut pg_version_file = None;
+            while let Some(entry) = futures::StreamExt::next(&mut entries).await {
+                let mut entry = entry?;
+                let path = entry.path()?.to_string_lossy().into_owned();
+                let mut buf = Vec::new();
+                if path == "global/pg_control" {
+                    entry.read_to_end(&mut buf).await?;
+                    pg_control = Some(buf);
+                } else if path == "PG_VERSION" {
+                    entry.read_to_end(&mut buf).await?;
+                    pg_version_file = Some(String::from_utf8(buf)?);
+                }
+            }
+            assert_eq!(
+                pg_version_file.as_deref().map(str::trim),
+                Some(pg_version.versionfile_string().trim()),
+                "{pg_version}"
+            );
+            let pg_control = pg_control.context("no pg_control in basebackup")?;
+            // PG_CONTROL_VERSION of each major (catalog/pg_control.h)
+            let pg_control_version = match pg_version {
+                PgMajorVersion::PG14 | PgMajorVersion::PG15 | PgMajorVersion::PG16 => 1300,
+                PgMajorVersion::PG17 => 1700,
+                PgMajorVersion::PG18 => 1800,
+            };
+            dispatch_pgversion!(pg_version, {
+                let cf = pgv::ControlFileData::decode(&pg_control)?;
+                assert_eq!(cf.pg_control_version, pg_control_version, "{pg_version}");
+                assert_eq!(
+                    cf.state,
+                    pgv::bindings::DBState_DB_SHUTDOWNED,
+                    "{pg_version}"
+                );
+            });
+            if pg_version == PgMajorVersion::PG18 {
+                // Kept from the initdb control file: initdb records whether
+                // char is signed on the build platform.
+                let cf = postgres_ffi::v18::ControlFileData::decode(&pg_control)?;
+                assert_eq!(cf.default_char_signedness, std::ffi::c_char::MIN != 0);
+                assert_eq!(
+                    cf.data_checksum_version, 0,
+                    "Neon runs without data checksums"
+                );
+            }
+        }
+        Ok(())
     }
 }

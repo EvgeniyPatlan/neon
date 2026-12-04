@@ -52,6 +52,8 @@ use tracing::{info, info_span};
 /// backwards-compatible changes to the metadata format.
 pub const STORAGE_FORMAT_VERSION: u16 = 3;
 
+/// Postgres major of timelines created without an explicit pg_version. Kept at
+/// 17, matching neon_local's default; 18 timelines are created by asking for it.
 pub const DEFAULT_PG_VERSION: PgMajorVersion = PgMajorVersion::PG17;
 
 // Magic constants used to identify different kinds of files

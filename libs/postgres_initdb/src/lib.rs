@@ -94,6 +94,13 @@ pub async fn do_run_initdb(args: RunInitdbArgs<'_>) -> Result<(), Error> {
         initdb_command.args(["--locale-provider", locale_provider]);
     }
 
+    // initdb enables data checksums by default since 18. Neon runs without
+    // them, as with 17 and earlier: pages that the pageserver reconstructs
+    // through WAL redo carry no valid checksum.
+    if pg_version >= PgMajorVersion::PG18 {
+        initdb_command.arg("--no-data-checksums");
+    }
+
     let initdb_proc = initdb_command.spawn().map_err(Error::Spawn)?;
 
     // Ideally we'd select here with the cancellation token, but the problem is that
