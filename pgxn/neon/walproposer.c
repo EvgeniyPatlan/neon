@@ -370,6 +370,7 @@ ShutdownConnection(Safekeeper *sk)
 	if (sk->voteResponse.termHistory.entries)
 		pfree(sk->voteResponse.termHistory.entries);
 	sk->voteResponse.termHistory.entries = NULL;
+	sk->voteResponse.termHistory.n_entries = 0;
 
 	sk->wp->api.conn_finish(sk);
 	sk->wp->api.rm_safekeeper_event_set(sk);
@@ -1176,6 +1177,14 @@ VotesCollected(WalProposer *wp)
 	wp->propTermStartLsn = InvalidXLogRecPtr;
 	wp->donorLastLogTerm = 0;
 	wp->truncateLsn = InvalidXLogRecPtr;
+
+	/*
+	 * Choose the donor again from the safekeepers that hold a vote now. A
+	 * donor kept from an earlier, failed count may have disconnected since,
+	 * and its vote response is freed then; when every current voter has an
+	 * empty log, nothing below would replace it.
+	 */
+	wp->donor = NULL;
 
 	/* legacy: generations disabled */
 	if (!WalProposerGenerationsEnabled(wp) && wp->mconf.generation == INVALID_GENERATION)
