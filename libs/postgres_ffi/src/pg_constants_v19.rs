@@ -89,6 +89,16 @@ pub const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
 pub const XLOG_HEAP2_PRUNE_VACUUM_SCAN: u8 = 0x20;
 pub const XLOG_HEAP2_PRUNE_VACUUM_CLEANUP: u8 = 0x30;
 
+/// sizeof(xl_heap_prune) (heapam_xlog.h): `uint16 flags`; the conflict
+/// horizon xid follows unaligned if XLHP_HAS_CONFLICT_HORIZON is set.
+pub const SIZE_OF_HEAP_PRUNE: usize = 2;
+/// xl_heap_prune.flags: the VM bits the record sets. With them the VM page is
+/// registered as block 1 (log_heap_prune_and_freeze()).
+pub const XLHP_VM_ALL_VISIBLE: u16 = 1 << 8;
+pub const XLHP_VM_ALL_FROZEN: u16 = 1 << 9;
+/// Block id of the VM page in a prune record that sets VM bits.
+pub const HEAP_PRUNE_BLKREF_VM: u8 = 1;
+
 
 pub const XLOG_OVERWRITE_CONTRECORD: u8 = 0xD0;
 pub const XLOG_CHECKPOINT_REDO: u8 = 0xE0;

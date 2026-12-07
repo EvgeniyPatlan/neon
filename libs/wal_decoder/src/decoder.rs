@@ -114,7 +114,7 @@ impl MetadataRecord {
             // Alternatively, one can make the checkpoint part of the subscription protocol
             // to the pageserver. This should work fine, but can be done at a later point.
             pg_constants::RM_XLOG_ID => {
-                Self::decode_xlog_record(&mut buf, decoded, next_record_lsn)?
+                Self::decode_xlog_record(&mut buf, decoded, next_record_lsn, pg_version)?
             }
             pg_constants::RM_LOGICALMSG_ID => {
                 Self::decode_logical_message_record(&mut buf, decoded)?
@@ -563,6 +563,10 @@ impl MetadataRecord {
                     anyhow::bail!("Unknown RMGR {} for Heap decoding", decoded.xl_rmid);
                 }
             }
+            PgMajorVersion::PG19 => {
+                (new_heap_blkno, old_heap_blkno, flags) =
+                    decode_heapam_vm_clears_v19(buf, decoded)?;
+            }
         }
 
         if new_heap_blkno.is_some() || old_heap_blkno.is_some() {
@@ -603,8 +607,11 @@ impl MetadataRecord {
         assert_eq!(decoded.xl_rmid, pg_constants::RM_NEON_ID);
 
         match pg_version {
-            // neon_xlog.h is byte-identical in the v16, v17 and v18 forks.
-            PgMajorVersion::PG16 | PgMajorVersion::PG17 | PgMajorVersion::PG18 => {
+            // neon_xlog.h is byte-identical in the v16, v17, v18 and v19 forks.
+            PgMajorVersion::PG16
+            | PgMajorVersion::PG17
+            | PgMajorVersion::PG18
+            | PgMajorVersion::PG19 => {
                 let info = decoded.xl_info & pg_constants::XLOG_HEAP_OPMASK;
 
                 // RM_NEON heap records register the heap page(s) only: block
@@ -842,8 +849,9 @@ impl MetadataRecord {
                     return Ok(Some(record));
                 }
             }
-            PgMajorVersion::PG18 => {
-                // dbcommands_xlog.h is unchanged from 17.
+            // dbcommands_xlog.h is unchanged from 17 in 18 and 19, and so are
+            // the XLOG_DBASE_* values.
+            PgMajorVersion::PG18 | PgMajorVersion::PG19 => {
                 if info == postgres_ffi::v18::bindings::XLOG_DBASE_CREATE_WAL_LOG {
                     tracing::debug!("XLOG_DBASE_CREATE_WAL_LOG: noop");
                 } else if info == postgres_ffi::v18::bindings::XLOG_DBASE_CREATE_FILE_COPY {
@@ -1037,8 +1045,35 @@ impl MetadataRecord {
         buf: &mut Bytes,
         decoded: &DecodedWALRecord,
         lsn: Lsn,
+        pg_version: PgMajorVersion,
     ) -> anyhow::Result<Option<MetadataRecord>> {
         let info = decoded.xl_info & pg_constants::XLR_RMGR_INFO_MASK;
+        if pg_version >= PgMajorVersion::PG19 {
+            // The record kinds new in 19, and XLOG_CHECKPOINT_REDO, which has
+            // data since 19. xlog_redo() does nothing with XLOG_ASSIGN_LSN and
+            // XLOG_CHECKPOINT_REDO; the pageserver keeps
+            // CheckPoint.logicalDecodingEnabled up to date with
+            // XLOG_LOGICAL_DECODING_STATUS_CHANGE.
+            let expected_len = match info {
+                pg_constants::XLOG_ASSIGN_LSN => {
+                    check_xlog_data_len("XLOG_ASSIGN_LSN", decoded, buf, 0)?;
+                    // Nothing for the pageserver to do.
+                    return Ok(None);
+                }
+                pg_constants::XLOG_LOGICAL_DECODING_STATUS_CHANGE => Some((
+                    "XLOG_LOGICAL_DECODING_STATUS_CHANGE",
+                    std::mem::size_of::<bool>(),
+                )),
+                postgres_ffi::v19::bindings::XLOG_CHECKPOINT_REDO => Some((
+                    "XLOG_CHECKPOINT_REDO",
+                    std::mem::size_of::<postgres_ffi::walrecord::v19::XlCheckpointRedo>(),
+                )),
+                _ => None,
+            };
+            if let Some((what, len)) = expected_len {
+                check_xlog_data_len(what, decoded, buf, len)?;
+            }
+        }
         Ok(Some(MetadataRecord::Xlog(XlogRecord::Raw(RawXlogRecord {
             info,
             lsn,
@@ -1133,6 +1168,224 @@ fn reject_vm_blocks(decoded: &DecodedWALRecord, what: &str) -> anyhow::Result<()
             blk.block_id
         );
     }
+    Ok(())
+}
+
+/// Postgres 19 RM_HEAP / RM_HEAP2 records: the (new_heap_blkno,
+/// old_heap_blkno, flags) of the VM bits to clear, as on 18.
+///
+/// Neon computes emit insert, multi_insert, delete, update, hot_update and
+/// lock as RM_NEON records (see decode_neonmgr_record), so the RM_HEAP /
+/// RM_HEAP2 records here are vanilla 19 WAL, or records the fork keeps
+/// (LOCK_UPDATED, the prune records). A VM block is allowed only in the three
+/// XLOG_HEAP2_PRUNE_* records (owner decision D1-A, see
+/// check_prune_vm_block): their VM block is stored as a Postgres record of
+/// the VM page and walredo replays it. Every other heap record with a VM
+/// block is refused: its data would be stored as heap redo on a VM page and
+/// clash with ClearVmBits. Block ids are taken from the record, never from
+/// the position in `decoded.blocks`.
+fn decode_heapam_vm_clears_v19(
+    buf: &mut Bytes,
+    decoded: &DecodedWALRecord,
+) -> anyhow::Result<(Option<u32>, Option<u32>, u8)> {
+    use postgres_ffi::v19::bindings as b19;
+    use postgres_ffi::walrecord::v19;
+
+    let mut new_heap_blkno: Option<u32> = None;
+    let mut old_heap_blkno: Option<u32> = None;
+    let mut flags = pg_constants::VISIBILITYMAP_VALID_BITS;
+    let info = decoded.xl_info & pg_constants::XLOG_HEAP_OPMASK;
+
+    if decoded.xl_rmid == pg_constants::RM_HEAP_ID {
+        if info == pg_constants::XLOG_HEAP_INSERT {
+            reject_vm_blocks(decoded, "XLOG_HEAP_INSERT")?;
+            let xlrec = v19::XlHeapInsert::decode(buf);
+            assert_eq!(0, buf.remaining());
+            if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
+                new_heap_blkno = Some(heap_blkno(decoded, b19::HEAP_INSERT_BLKREF_HEAP)?);
+            }
+        } else if info == pg_constants::XLOG_HEAP_DELETE {
+            reject_vm_blocks(decoded, "XLOG_HEAP_DELETE")?;
+            let xlrec = v19::XlHeapDelete::decode(buf);
+            if (xlrec.flags & pg_constants::XLH_DELETE_ALL_VISIBLE_CLEARED) != 0 {
+                new_heap_blkno = Some(heap_blkno(decoded, b19::HEAP_DELETE_BLKREF_HEAP)?);
+            }
+        } else if info == pg_constants::XLOG_HEAP_UPDATE
+            || info == pg_constants::XLOG_HEAP_HOT_UPDATE
+        {
+            reject_vm_blocks(decoded, "XLOG_HEAP_UPDATE")?;
+            let xlrec = v19::XlHeapUpdate::decode(buf);
+            let new_blkno = heap_blkno(decoded, b19::HEAP_UPDATE_BLKREF_HEAP_NEW)?;
+            if (xlrec.flags & pg_constants::XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED) != 0 {
+                // The old heap block is only registered when it differs from
+                // the new one.
+                old_heap_blkno = Some(
+                    heap_blkno(decoded, b19::HEAP_UPDATE_BLKREF_HEAP_OLD).unwrap_or(new_blkno),
+                );
+            }
+            if (xlrec.flags & pg_constants::XLH_UPDATE_NEW_ALL_VISIBLE_CLEARED) != 0 {
+                new_heap_blkno = Some(new_blkno);
+            }
+        } else if info == pg_constants::XLOG_HEAP_LOCK {
+            reject_vm_blocks(decoded, "XLOG_HEAP_LOCK")?;
+            let xlrec = v19::XlHeapLock::decode(buf);
+            if (xlrec.flags & pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED) != 0 {
+                old_heap_blkno = Some(heap_blkno(decoded, b19::HEAP_LOCK_BLKREF_HEAP)?);
+                flags = pg_constants::VISIBILITYMAP_ALL_FROZEN;
+            }
+        } else {
+            reject_vm_blocks(decoded, "RM_HEAP")?;
+        }
+    } else if decoded.xl_rmid == pg_constants::RM_HEAP2_ID {
+        if info == b19::XLOG_HEAP2_PRUNE_ON_ACCESS
+            || info == b19::XLOG_HEAP2_PRUNE_VACUUM_SCAN
+            || info == b19::XLOG_HEAP2_PRUNE_VACUUM_CLEANUP
+        {
+            anyhow::ensure!(
+                buf.remaining() >= b19::SIZE_OF_HEAP_PRUNE,
+                "XLOG_HEAP2_PRUNE record (info {:#04x}) has {} bytes of main data, \
+                 shorter than xl_heap_prune",
+                decoded.xl_info,
+                buf.remaining()
+            );
+            let xlrec_flags = buf.get_u16_le();
+            check_prune_vm_block(decoded, xlrec_flags)?;
+            // The VM bits set here reach the VM page through walredo: the
+            // record is stored for the VM block too (SerializedValueBatch).
+        } else if info == pg_constants::XLOG_HEAP2_MULTI_INSERT {
+            reject_vm_blocks(decoded, "XLOG_HEAP2_MULTI_INSERT")?;
+            let xlrec = v19::XlHeapMultiInsert::decode(buf);
+
+            let offset_array_len = if decoded.xl_info & pg_constants::XLOG_HEAP_INIT_PAGE > 0 {
+                // the offsets array is omitted if XLOG_HEAP_INIT_PAGE is set
+                0
+            } else {
+                size_of::<u16>() * xlrec.ntuples as usize
+            };
+            assert_eq!(offset_array_len, buf.remaining());
+
+            if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
+                new_heap_blkno = Some(heap_blkno(decoded, b19::HEAP_MULTI_INSERT_BLKREF_HEAP)?);
+            }
+        } else if info == pg_constants::XLOG_HEAP2_LOCK_UPDATED {
+            // Emitted by Neon computes. As in 17 and 18 it registers only the
+            // heap page, as block 0, on the fork.
+            reject_vm_blocks(decoded, "XLOG_HEAP2_LOCK_UPDATED")?;
+            let xlrec = v19::XlHeapLockUpdated::decode(buf);
+            if (xlrec.flags & pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED) != 0 {
+                old_heap_blkno = Some(heap_blkno(decoded, 0)?);
+                flags = pg_constants::VISIBILITYMAP_ALL_FROZEN;
+            }
+        } else {
+            // XLOG_HEAP2_REWRITE, XLOG_HEAP2_NEW_CID. There is no
+            // XLOG_HEAP2_VISIBLE in 19.
+            reject_vm_blocks(decoded, "RM_HEAP2")?;
+        }
+    } else {
+        anyhow::bail!("Unknown RMGR {} for Heap decoding", decoded.xl_rmid);
+    }
+
+    Ok((new_heap_blkno, old_heap_blkno, flags))
+}
+
+/// Postgres 19 prune records (XLOG_HEAP2_PRUNE_ON_ACCESS, _VACUUM_SCAN and
+/// _VACUUM_CLEANUP) set VM bits: log_heap_prune_and_freeze() registers the VM
+/// page as block 1 and sets XLHP_VM_ALL_VISIBLE (and XLHP_VM_ALL_FROZEN) in
+/// `xl_heap_prune.flags`. COPY FREEZE on our fork logs its VM bits the same
+/// way, as PRUNE_VACUUM_SCAN with no items.
+///
+/// Under owner decision D1-A the record is stored for the VM page too and
+/// walredo replays it there. So a VM block is accepted only in that form:
+/// as block id 1, with XLHP_VM_ALL_VISIBLE set, and for the same relation as
+/// heap block 0. A VM flag without the VM block is refused as well, since
+/// upstream always registers the two together.
+fn check_prune_vm_block(decoded: &DecodedWALRecord, xlrec_flags: u16) -> anyhow::Result<()> {
+    use postgres_ffi::v19::bindings as b19;
+
+    let what = |problem: String| {
+        anyhow::anyhow!(
+            "XLOG_HEAP2_PRUNE record (rmgr {}, info {:#04x}, flags {:#06x}) {problem}; \
+             only a VM block as block id {} with XLHP_VM_ALL_VISIBLE set, for the \
+             relation of heap block 0, is supported",
+            decoded.xl_rmid,
+            decoded.xl_info,
+            xlrec_flags,
+            b19::HEAP_PRUNE_BLKREF_VM,
+        )
+    };
+
+    let vm_flags = xlrec_flags & (b19::XLHP_VM_ALL_VISIBLE | b19::XLHP_VM_ALL_FROZEN);
+    let mut vm_blocks = decoded
+        .blocks
+        .iter()
+        .filter(|blk| blk.forknum == VISIBILITYMAP_FORKNUM);
+    let Some(vm_blk) = vm_blocks.next() else {
+        if vm_flags != 0 {
+            return Err(what("sets VM bits without a VM block".to_string()));
+        }
+        return Ok(());
+    };
+    if let Some(extra) = vm_blocks.next() {
+        return Err(what(format!(
+            "registers a second visibility map block {} as block id {}",
+            extra.blkno, extra.block_id
+        )));
+    }
+    if vm_blk.block_id != b19::HEAP_PRUNE_BLKREF_VM {
+        return Err(what(format!(
+            "registers visibility map block {} as block id {}",
+            vm_blk.blkno, vm_blk.block_id
+        )));
+    }
+    if xlrec_flags & b19::XLHP_VM_ALL_VISIBLE == 0 {
+        return Err(what(format!(
+            "registers visibility map block {} without XLHP_VM_ALL_VISIBLE",
+            vm_blk.blkno
+        )));
+    }
+    let heap_blk = decoded
+        .blocks
+        .iter()
+        .find(|blk| blk.block_id == 0 && blk.forknum == MAIN_FORKNUM)
+        .ok_or_else(|| what("has no heap block with block id 0".to_string()))?;
+    let same_rel = (
+        heap_blk.rnode_spcnode,
+        heap_blk.rnode_dbnode,
+        heap_blk.rnode_relnode,
+    ) == (
+        vm_blk.rnode_spcnode,
+        vm_blk.rnode_dbnode,
+        vm_blk.rnode_relnode,
+    );
+    if !same_rel {
+        return Err(what(format!(
+            "registers visibility map block {} of relation {}/{}/{}, not of the heap \
+             block's relation {}/{}/{}",
+            vm_blk.blkno,
+            vm_blk.rnode_spcnode,
+            vm_blk.rnode_dbnode,
+            vm_blk.rnode_relnode,
+            heap_blk.rnode_spcnode,
+            heap_blk.rnode_dbnode,
+            heap_blk.rnode_relnode
+        )));
+    }
+    Ok(())
+}
+
+/// Fails unless the main data of an xlog record is exactly `len` bytes.
+fn check_xlog_data_len(
+    what: &str,
+    decoded: &DecodedWALRecord,
+    buf: &Bytes,
+    len: usize,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        buf.remaining() == len,
+        "{what} record (info {:#04x}) has {} bytes of main data, expected {len}",
+        decoded.xl_info,
+        buf.remaining()
+    );
     Ok(())
 }
 

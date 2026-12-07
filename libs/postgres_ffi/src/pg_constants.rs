@@ -107,6 +107,11 @@ pub const XLOG_SWITCH: u8 = 0x40;
 pub const XLOG_FPI_FOR_HINT: u8 = 0xA0;
 pub const XLOG_FPI: u8 = 0xB0;
 
+// Postgres 19: new xlog record kinds. XLOG_ASSIGN_LSN has no data; the data of
+// XLOG_LOGICAL_DECODING_STATUS_CHANGE is the new status, one bool.
+pub const XLOG_ASSIGN_LSN: u8 = 0xC0;
+pub const XLOG_LOGICAL_DECODING_STATUS_CHANGE: u8 = 0xF0;
+
 // From multixact.h
 pub const FIRST_MULTIXACT_ID: u32 = 1;
 pub const MAX_MULTIXACT_ID: u32 = 0xFFFFFFFF;

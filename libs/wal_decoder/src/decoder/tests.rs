@@ -22,6 +22,8 @@ struct Blk {
     id: u8,
     forknum: u8,
     blkno: u32,
+    /// relfilenode; tablespace and database are always SPC and DB.
+    rel: u32,
     data: &'static [u8],
 }
 
@@ -30,6 +32,7 @@ fn heap(id: u8, blkno: u32) -> Blk {
         id,
         forknum: MAIN_FORKNUM,
         blkno,
+        rel: REL,
         data: &[],
     }
 }
@@ -39,6 +42,7 @@ fn vm(id: u8, blkno: u32) -> Blk {
         id,
         forknum: VISIBILITYMAP_FORKNUM,
         blkno,
+        rel: REL,
         data: &[],
     }
 }
@@ -46,23 +50,24 @@ fn vm(id: u8, blkno: u32) -> Blk {
 fn record(rmid: u8, info: u8, blocks: &[Blk], main: &[u8]) -> Bytes {
     assert!(main.len() < 256, "short main data header only");
     let mut body = BytesMut::new();
-    let mut prev_rel = false;
+    let mut prev_rel: Option<u32> = None;
     for b in blocks {
         body.put_u8(b.id);
+        let same_rel = prev_rel == Some(b.rel);
         let mut fork_flags = b.forknum;
         if !b.data.is_empty() {
             fork_flags |= pg_constants::BKPBLOCK_HAS_DATA;
         }
-        if prev_rel {
+        if same_rel {
             fork_flags |= pg_constants::BKPBLOCK_SAME_REL;
         }
         body.put_u8(fork_flags);
         body.put_u16_le(b.data.len() as u16);
-        if !prev_rel {
+        if !same_rel {
             body.put_u32_le(SPC);
             body.put_u32_le(DB);
-            body.put_u32_le(REL);
-            prev_rel = true;
+            body.put_u32_le(b.rel);
+            prev_rel = Some(b.rel);
         }
         body.put_u32_le(b.blkno);
     }
@@ -111,7 +116,7 @@ fn vm_bits(md: Option<MetadataRecord>) -> (Option<u32>, Option<u32>, u8) {
 }
 
 /// xl_neon_heap_update: old_xmax, old_offnum, old_infobits_set, flags, t_cid,
-/// new_xmax, new_offnum (neon_xlog.h, same in the v16, v17 and v18 forks).
+/// new_xmax, new_offnum (neon_xlog.h, same in the v16, v17, v18 and v19 forks).
 fn neon_update_main(flags: u8) -> Vec<u8> {
     let mut m = BytesMut::new();
     m.put_u32_le(1001);
@@ -140,10 +145,11 @@ fn heap_update_main(flags: u8) -> Vec<u8> {
 const BOTH_CLEARED: u8 = pg_constants::XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED
     | pg_constants::XLH_UPDATE_NEW_ALL_VISIBLE_CLEARED;
 
-const NEON_RMGR_VERSIONS: [PgMajorVersion; 3] = [
+const NEON_RMGR_VERSIONS: [PgMajorVersion; 4] = [
     PgMajorVersion::PG16,
     PgMajorVersion::PG17,
     PgMajorVersion::PG18,
+    PgMajorVersion::PG19,
 ];
 
 #[test]
@@ -223,6 +229,7 @@ fn heap2_lock_updated_clears_all_frozen_of_block_0() {
         PgMajorVersion::PG16,
         PgMajorVersion::PG17,
         PgMajorVersion::PG18,
+        PgMajorVersion::PG19,
     ] {
         let rec = record(
             pg_constants::RM_HEAP2_ID,
@@ -321,6 +328,7 @@ fn xact_commit_prepared_with_dropped_stats() {
         (PgMajorVersion::PG16, 12),
         (PgMajorVersion::PG17, 12),
         (PgMajorVersion::PG18, 16),
+        (PgMajorVersion::PG19, 16),
     ] {
         let mut m = BytesMut::new();
         m.put_i64_le(123); // xact_time
@@ -358,6 +366,471 @@ fn pg18_dbase_create_file_copy() {
         &m,
     );
     match decode(PgMajorVersion::PG18, rec).unwrap() {
+        Some(MetadataRecord::Dbase(DbaseRecord::Create(c))) => {
+            assert_eq!(
+                (c.db_id, c.tablespace_id, c.src_db_id, c.src_tablespace_id),
+                (16400, 1663, 1, 1663)
+            );
+        }
+        _ => panic!("expected DbaseCreate"),
+    }
+}
+
+// Postgres 19 (owner decision D1-A).
+//
+// 19 has no XLOG_HEAP2_VISIBLE. VM bits are set by the three
+// XLOG_HEAP2_PRUNE_* records, which carry XLHP_VM_ALL_VISIBLE (and
+// XLHP_VM_ALL_FROZEN) in xl_heap_prune.flags and register the VM page as
+// block 1. The decoder keeps that VM block, so the record is stored in the VM
+// page's history and walredo replays it. Every other VM block is refused.
+
+const PG19: PgMajorVersion = PgMajorVersion::PG19;
+
+/// xl_heap_prune.flags bits (heapam_xlog.h, 19).
+const XLHP_VM_ALL_VISIBLE: u16 = 1 << 8;
+const XLHP_VM_ALL_FROZEN: u16 = 1 << 9;
+const XLHP_HAS_CONFLICT_HORIZON: u16 = 1 << 3;
+
+/// Main data of a prune record: xl_heap_prune { uint16 flags } and, with
+/// XLHP_HAS_CONFLICT_HORIZON, the unaligned conflict horizon xid.
+fn prune_main(flags: u16) -> Vec<u8> {
+    let mut m = BytesMut::new();
+    m.put_u16_le(flags);
+    if flags & XLHP_HAS_CONFLICT_HORIZON != 0 {
+        m.put_u32_le(999);
+    }
+    m.to_vec()
+}
+
+fn vm_of_rel(id: u8, blkno: u32, rel: u32) -> Blk {
+    Blk {
+        rel,
+        ..vm(id, blkno)
+    }
+}
+
+/// Decodes a record for an unsharded tenant and returns the whole result.
+fn decode_full(pg_version: PgMajorVersion, rec: Bytes) -> anyhow::Result<InterpretedWalRecord> {
+    let shard = ShardIdentity::unsharded();
+    let mut recs =
+        InterpretedWalRecord::from_bytes_filtered(rec, &[shard], Lsn(0x1000), pg_version)?;
+    Ok(recs.remove(&shard).unwrap())
+}
+
+/// The values the batch stores, by key.
+fn batch_values(
+    rec: &InterpretedWalRecord,
+) -> Vec<(pageserver_api::key::CompactKey, crate::models::value::Value)> {
+    use utils::bin_ser::BeSer;
+
+    rec.batch
+        .metadata
+        .iter()
+        .filter_map(|m| match m {
+            crate::serialized_batch::ValueMeta::Serialized(s) => {
+                let off = s.batch_offset as usize;
+                let val =
+                    crate::models::value::Value::des(&rec.batch.raw[off..off + s.len]).unwrap();
+                Some((s.key, val))
+            }
+            crate::serialized_batch::ValueMeta::Observed(_) => None,
+        })
+        .collect()
+}
+
+fn key_of(forknum: u8, rel: u32, blkno: u32) -> pageserver_api::key::CompactKey {
+    pageserver_api::key::rel_block_to_key(
+        pageserver_api::reltag::RelTag {
+            spcnode: SPC,
+            dbnode: DB,
+            relnode: rel,
+            forknum,
+        },
+        blkno,
+    )
+    .to_compact()
+}
+
+fn err_of(pg_version: PgMajorVersion, rec: Bytes) -> String {
+    match decode(pg_version, rec) {
+        Ok(_) => panic!("expected the record to be refused"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// Under D1-A the VM block of a prune record is stored like the heap block:
+/// the whole record, as a Postgres record for walredo, keyed to
+/// (VISIBILITYMAP_FORKNUM, vm blkno). No ClearVmBits is emitted.
+fn assert_prune_stored_for_heap_and_vm(info: u8, flags: u16, heap_blkno: u32, vm_blkno: u32) {
+    let rec = record(
+        pg_constants::RM_HEAP2_ID,
+        info,
+        &[heap(0, heap_blkno), vm(1, vm_blkno)],
+        &prune_main(flags),
+    );
+    let interpreted = decode_full(PG19, rec.clone()).unwrap();
+    assert!(
+        interpreted.metadata_record.is_none(),
+        "a prune record has no metadata record"
+    );
+    let values = batch_values(&interpreted);
+    let expected =
+        crate::models::value::Value::WalRecord(crate::models::record::NeonWalRecord::Postgres {
+            will_init: false,
+            rec,
+        });
+    assert_eq!(
+        values,
+        vec![
+            (key_of(MAIN_FORKNUM, REL, heap_blkno), expected.clone()),
+            (key_of(VISIBILITYMAP_FORKNUM, REL, vm_blkno), expected),
+        ]
+    );
+}
+
+#[test]
+fn v19_prune_with_vm_block_accepted() {
+    assert_prune_stored_for_heap_and_vm(
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_ON_ACCESS,
+        XLHP_VM_ALL_VISIBLE | XLHP_HAS_CONFLICT_HORIZON,
+        10,
+        0,
+    );
+}
+
+/// COPY FREEZE on our 19 fork (78ab02c79ef): heap_multi_insert() logs the VM
+/// bits with log_heap_prune_and_freeze() as PRUNE_VACUUM_SCAN, with no items,
+/// no conflict horizon, no cleanup lock, the VM page as block 1 and
+/// ALL_VISIBLE | ALL_FROZEN.
+#[test]
+fn v19_prune_copy_freeze_shape_accepted() {
+    assert_prune_stored_for_heap_and_vm(
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_VACUUM_SCAN,
+        XLHP_VM_ALL_VISIBLE | XLHP_VM_ALL_FROZEN,
+        32800,
+        1,
+    );
+}
+
+/// The second VACUUM pass (lazy_vacuum_heap_page) sets VM bits through a
+/// PRUNE_VACUUM_CLEANUP record on 19.
+#[test]
+fn v19_prune_vacuum_cleanup_with_vm_block_accepted() {
+    assert_prune_stored_for_heap_and_vm(
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_VACUUM_CLEANUP,
+        XLHP_VM_ALL_VISIBLE | XLHP_VM_ALL_FROZEN | XLHP_HAS_CONFLICT_HORIZON,
+        5,
+        0,
+    );
+}
+
+#[test]
+fn v19_prune_without_vm_block_accepted() {
+    let rec = record(
+        pg_constants::RM_HEAP2_ID,
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_ON_ACCESS,
+        &[heap(0, 10)],
+        &prune_main(XLHP_HAS_CONFLICT_HORIZON),
+    );
+    let interpreted = decode_full(PG19, rec).unwrap();
+    assert!(interpreted.metadata_record.is_none());
+    assert_eq!(batch_values(&interpreted).len(), 1);
+}
+
+#[test]
+fn v19_prune_vm_block_without_vm_flag_refused() {
+    let rec = record(
+        pg_constants::RM_HEAP2_ID,
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_ON_ACCESS,
+        &[heap(0, 10), vm(1, 0)],
+        &prune_main(XLHP_HAS_CONFLICT_HORIZON),
+    );
+    let err = err_of(PG19, rec);
+    assert!(err.contains("XLOG_HEAP2_PRUNE"), "{err}");
+    assert!(err.contains("XLHP_VM_ALL_VISIBLE"), "{err}");
+
+    // ALL_FROZEN alone is not enough either.
+    let rec = record(
+        pg_constants::RM_HEAP2_ID,
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_VACUUM_SCAN,
+        &[heap(0, 10), vm(1, 0)],
+        &prune_main(XLHP_VM_ALL_FROZEN),
+    );
+    let err = err_of(PG19, rec);
+    assert!(err.contains("XLOG_HEAP2_PRUNE"), "{err}");
+}
+
+#[test]
+fn v19_prune_vm_block_other_relation_refused() {
+    let rec = record(
+        pg_constants::RM_HEAP2_ID,
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_ON_ACCESS,
+        &[heap(0, 10), vm_of_rel(1, 0, REL + 1)],
+        &prune_main(XLHP_VM_ALL_VISIBLE),
+    );
+    let err = err_of(PG19, rec);
+    assert!(err.contains("XLOG_HEAP2_PRUNE"), "{err}");
+    assert!(err.contains("relation"), "{err}");
+}
+
+#[test]
+fn v19_prune_vm_block_other_block_id_refused() {
+    for blocks in [
+        // VM block as block 2
+        vec![heap(0, 10), vm(2, 0)],
+        // VM block as block 0, the heap block missing
+        vec![vm(0, 0)],
+        // a second VM block
+        vec![heap(0, 10), vm(1, 0), vm(2, 1)],
+    ] {
+        let rec = record(
+            pg_constants::RM_HEAP2_ID,
+            postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_VACUUM_SCAN,
+            &blocks,
+            &prune_main(XLHP_VM_ALL_VISIBLE | XLHP_VM_ALL_FROZEN),
+        );
+        let err = err_of(PG19, rec);
+        assert!(err.contains("XLOG_HEAP2_PRUNE"), "{err}");
+    }
+}
+
+/// The flag without the block: upstream always registers the VM page with
+/// the flag, so this is a format we don't know.
+#[test]
+fn v19_prune_vm_flag_without_vm_block_refused() {
+    let rec = record(
+        pg_constants::RM_HEAP2_ID,
+        postgres_ffi::v19::bindings::XLOG_HEAP2_PRUNE_ON_ACCESS,
+        &[heap(0, 10)],
+        &prune_main(XLHP_VM_ALL_VISIBLE),
+    );
+    let err = err_of(PG19, rec);
+    assert!(err.contains("XLOG_HEAP2_PRUNE"), "{err}");
+}
+
+/// xl_heap_delete / xl_heap_lock: xmax, offnum, infobits_set, flags.
+fn xmax_offnum_infobits_flags(flags: u8) -> Vec<u8> {
+    let mut m = BytesMut::new();
+    m.put_u32_le(1001);
+    m.put_u16_le(3);
+    m.put_u8(0);
+    m.put_u8(flags);
+    m.to_vec()
+}
+
+fn assert_refused_naming(rmid: u8, info: u8, blocks: &[Blk], main: &[u8], name: &str) {
+    let err = err_of(PG19, record(rmid, info, blocks, main));
+    assert!(err.contains(name), "{name}: {err}");
+}
+
+#[test]
+fn v19_heap_insert_with_vm_block_refused() {
+    assert_refused_naming(
+        pg_constants::RM_HEAP_ID,
+        pg_constants::XLOG_HEAP_INSERT,
+        &[heap(0, 7), vm(1, 0)],
+        &[5, 0, pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED],
+        "XLOG_HEAP_INSERT",
+    );
+}
+
+#[test]
+fn v19_heap_delete_with_vm_block_refused() {
+    assert_refused_naming(
+        pg_constants::RM_HEAP_ID,
+        pg_constants::XLOG_HEAP_DELETE,
+        &[heap(0, 7), vm(1, 0)],
+        &xmax_offnum_infobits_flags(pg_constants::XLH_DELETE_ALL_VISIBLE_CLEARED),
+        "XLOG_HEAP_DELETE",
+    );
+}
+
+#[test]
+fn v19_heap_update_with_vm_block_refused() {
+    assert_refused_naming(
+        pg_constants::RM_HEAP_ID,
+        pg_constants::XLOG_HEAP_UPDATE,
+        &[heap(0, 10), heap(1, 20), vm(2, 0), vm(3, 0)],
+        &heap_update_main(BOTH_CLEARED),
+        "XLOG_HEAP_UPDATE",
+    );
+}
+
+#[test]
+fn v19_heap_lock_with_vm_block_refused() {
+    assert_refused_naming(
+        pg_constants::RM_HEAP_ID,
+        pg_constants::XLOG_HEAP_LOCK,
+        &[heap(0, 7), vm(1, 0)],
+        &xmax_offnum_infobits_flags(pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED),
+        "XLOG_HEAP_LOCK",
+    );
+}
+
+#[test]
+fn v19_heap_multi_insert_with_vm_block_refused() {
+    // xl_heap_multi_insert: flags, padding, ntuples = 0
+    assert_refused_naming(
+        pg_constants::RM_HEAP2_ID,
+        pg_constants::XLOG_HEAP2_MULTI_INSERT,
+        &[heap(0, 7), vm(1, 0)],
+        &[pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED, 0, 0, 0],
+        "XLOG_HEAP2_MULTI_INSERT",
+    );
+}
+
+#[test]
+fn v19_heap_lock_updated_with_vm_block_refused() {
+    assert_refused_naming(
+        pg_constants::RM_HEAP2_ID,
+        pg_constants::XLOG_HEAP2_LOCK_UPDATED,
+        &[heap(0, 42), vm(1, 0)],
+        &xmax_offnum_infobits_flags(pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED),
+        "XLOG_HEAP2_LOCK_UPDATED",
+    );
+}
+
+/// Any other heap record with a VM block is refused too: on 19 only the
+/// prune records may carry one.
+#[test]
+fn v19_other_heap2_record_with_vm_block_refused() {
+    // XLOG_HEAP2_NEW_CID (0x70), no VM block expected.
+    assert_refused_naming(
+        pg_constants::RM_HEAP2_ID,
+        0x70,
+        &[heap(0, 7), vm(1, 0)],
+        &[0; 8],
+        "RM_HEAP2",
+    );
+}
+
+#[test]
+fn v19_rm_neon_with_vm_block_refused() {
+    assert_refused_naming(
+        pg_constants::RM_NEON_ID,
+        pg_constants::XLOG_NEON_HEAP_INSERT,
+        &[heap(0, 7), vm(1, 0)],
+        &[5, 0, pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED],
+        "RM_NEON",
+    );
+}
+
+#[test]
+fn v19_rm_neon_insert_clears_vm_from_flags() {
+    let rec = record(
+        pg_constants::RM_NEON_ID,
+        pg_constants::XLOG_NEON_HEAP_INSERT,
+        &[heap(0, 7)],
+        &[5, 0, pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED],
+    );
+    assert_eq!(
+        vm_bits(decode(PG19, rec).unwrap()),
+        (Some(7), None, pg_constants::VISIBILITYMAP_VALID_BITS)
+    );
+}
+
+/// Vanilla 19 RM_HEAP records without VM blocks decode as on 18.
+#[test]
+fn v19_vanilla_heap_update_uses_block_ids() {
+    let rec = record(
+        pg_constants::RM_HEAP_ID,
+        pg_constants::XLOG_HEAP_UPDATE,
+        &[heap(0, 10), heap(1, 20)],
+        &heap_update_main(BOTH_CLEARED),
+    );
+    assert_eq!(
+        vm_bits(decode(PG19, rec).unwrap()),
+        (Some(10), Some(20), pg_constants::VISIBILITYMAP_VALID_BITS)
+    );
+}
+
+fn raw_xlog(md: Option<MetadataRecord>) -> RawXlogRecord {
+    match md {
+        Some(MetadataRecord::Xlog(XlogRecord::Raw(raw))) => raw,
+        _ => panic!("expected a raw xlog record"),
+    }
+}
+
+/// XLOG_LOGICAL_DECODING_STATUS_CHANGE (one bool) goes to the pageserver,
+/// which keeps CheckPoint.logicalDecodingEnabled up to date with it.
+#[test]
+fn v19_logical_decoding_status_change_is_passed_on() {
+    let rec = record(
+        pg_constants::RM_XLOG_ID,
+        pg_constants::XLOG_LOGICAL_DECODING_STATUS_CHANGE,
+        &[],
+        &[1],
+    );
+    let raw = raw_xlog(decode(PG19, rec).unwrap());
+    assert_eq!(raw.info, pg_constants::XLOG_LOGICAL_DECODING_STATUS_CHANGE);
+    assert_eq!(&raw.buf[..], &[1]);
+
+    let bad = record(
+        pg_constants::RM_XLOG_ID,
+        pg_constants::XLOG_LOGICAL_DECODING_STATUS_CHANGE,
+        &[],
+        &[1, 0],
+    );
+    let err = err_of(PG19, bad);
+    assert!(err.contains("XLOG_LOGICAL_DECODING_STATUS_CHANGE"), "{err}");
+}
+
+/// XLOG_CHECKPOINT_REDO carries xl_checkpoint_redo { int wal_level } since
+/// 19. Postgres redo does nothing with it; the decoder checks its size.
+#[test]
+fn v19_checkpoint_redo_carries_wal_level() {
+    let rec = record(
+        pg_constants::RM_XLOG_ID,
+        postgres_ffi::v19::bindings::XLOG_CHECKPOINT_REDO,
+        &[],
+        &3i32.to_le_bytes(),
+    );
+    let raw = raw_xlog(decode(PG19, rec).unwrap());
+    assert_eq!(raw.info, postgres_ffi::v19::bindings::XLOG_CHECKPOINT_REDO);
+    let mut buf = raw.buf.clone();
+    assert_eq!(
+        postgres_ffi::walrecord::v19::XlCheckpointRedo::decode(&mut buf).wal_level,
+        3
+    );
+
+    let bad = record(
+        pg_constants::RM_XLOG_ID,
+        postgres_ffi::v19::bindings::XLOG_CHECKPOINT_REDO,
+        &[],
+        &[],
+    );
+    let err = err_of(PG19, bad);
+    assert!(err.contains("XLOG_CHECKPOINT_REDO"), "{err}");
+}
+
+/// XLOG_ASSIGN_LSN has no data and changes nothing (xlog_redo()); the
+/// decoder does not pass it on.
+#[test]
+fn v19_assign_lsn_is_dropped() {
+    let rec = record(
+        pg_constants::RM_XLOG_ID,
+        pg_constants::XLOG_ASSIGN_LSN,
+        &[],
+        &[],
+    );
+    let interpreted = decode_full(PG19, rec).unwrap();
+    assert!(interpreted.metadata_record.is_none());
+    assert!(batch_values(&interpreted).is_empty());
+}
+
+#[test]
+fn v19_dbase_create_file_copy() {
+    let mut m = BytesMut::new();
+    for v in [16400u32, 1663, 1, 1663] {
+        m.put_u32_le(v);
+    }
+    let rec = record(
+        pg_constants::RM_DBASE_ID,
+        postgres_ffi::v19::bindings::XLOG_DBASE_CREATE_FILE_COPY,
+        &[],
+        &m,
+    );
+    match decode(PG19, rec).unwrap() {
         Some(MetadataRecord::Dbase(DbaseRecord::Create(c))) => {
             assert_eq!(
                 (c.db_id, c.tablespace_id, c.src_db_id, c.src_tablespace_id),
