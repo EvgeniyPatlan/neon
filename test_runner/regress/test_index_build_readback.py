@@ -9,22 +9,26 @@ from fixtures.neon_fixtures import wait_for_last_flush_lsn, wait_replica_caughtu
 if TYPE_CHECKING:
     from fixtures.neon_fixtures import Endpoint, NeonEnv
 
-# (index name, CREATE INDEX clause, query that the index answers)
+# (index name, CREATE INDEX clause, query that only this index can answer).
+# p and q hold the same points: GiST is built on p, SP-GiST on q, so each
+# query has exactly one index it can use.
 INDEXES = [
     (
         "pts_gist",
+        # point_ops has sortsupport: a sorted build
         "USING gist (p)",
         "SELECT count(*) FROM pts WHERE p <@ box '((100,100),(900,900))'",
     ),
     (
         "pts_gist_box",
-        "USING gist (box(p, p))",
+        # box_ops has no sortsupport; buffering=on forces the buffered build
+        "USING gist (box(p, p)) WITH (buffering = on)",
         "SELECT count(*) FROM pts WHERE box(p, p) && box '((100,100),(900,900))'",
     ),
     (
         "pts_spgist",
-        "USING spgist (p)",
-        "SELECT count(*) FROM pts WHERE p <@ box '((100,100),(900,900))'",
+        "USING spgist (q)",
+        "SELECT count(*) FROM pts WHERE q <@ box '((100,100),(900,900))'",
     ),
     ("pts_gin", "USING gin (a)", "SELECT count(*) FROM pts WHERE a @> array[7, 0]"),
     (
@@ -34,14 +38,24 @@ INDEXES = [
     ),
 ]
 
-# Forces the planner onto the index for the queries above.
+# Forces the planner onto an index for the queries above (EXPLAIN checks which).
 INDEX_ONLY = "SET enable_seqscan = off; SET enable_indexscan = on; SET enable_bitmapscan = on; "
 SEQ_ONLY = "SET enable_seqscan = on; SET enable_indexscan = off; SET enable_bitmapscan = off; "
 
+# The notices kept from an index build (see BuildNotices).
+BUILD_NOTICES = re.compile(
+    r"building index|buffered GiST build|begin index sort|of worker \d+|parallel workers"
+)
+
 
 class BuildNotices(list[str]):
+    """
+    Keeps only the notices that tell how an index was built: neon's smgr floods
+    DEBUG1 with its own, and psycopg2 keeps only the last 50 notices.
+    """
+
     def append(self, notice: str) -> None:
-        if "building index" in notice:
+        if BUILD_NOTICES.search(notice):
             super().append(notice)
 
 
@@ -57,26 +71,73 @@ def counts(endpoint: Endpoint, prefix: str) -> list[int]:
     return result
 
 
+def check_plans(endpoint: Endpoint, where: str):
+    # each query's plan scans its own index
+    with endpoint.cursor() as cur:
+        cur.execute(INDEX_ONLY)
+        for name, _, query in INDEXES:
+            cur.execute(f"EXPLAIN (COSTS OFF) {query}")
+            plan = "\n".join(r[0] for r in cur.fetchall())
+            assert re.search(rf"\b{name}\b", plan), f"{where}: {name} not used:\n{plan}"
+
+
 def check_readback(endpoint: Endpoint, expected: list[int], where: str):
-    # every index exists, is valid, and answers the same as a sequential scan
+    # every index exists, is valid, is the one its query scans, and answers
+    # the same as a sequential scan
     rows = endpoint.safe_psql(
         "SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
         "WHERE c.relname LIKE 'pts_%' ORDER BY 1"
     )
     assert sorted(r[0] for r in rows) == sorted(n for n, _, _ in INDEXES), where
     assert all(r[1] for r in rows), f"{where}: invalid index {rows}"
+    check_plans(endpoint, where)
     got = counts(endpoint, INDEX_ONLY)
     log.info(f"{where}: index scans {got}, expected {expected}")
     assert got == expected, f"{where}: index scans {got} != sequential scans {expected}"
 
 
+def build_indexes(primary: Endpoint) -> dict[str, list[str]]:
+    """Builds the indexes, returns each build's notices."""
+    conn = primary.connect()
+    conn.notices = BuildNotices()
+    cur = conn.cursor()
+    # DEBUG1: index_build()'s parallel request and GiST's buffering switch;
+    # trace_sort: LOG lines from each tuplesort, workers' included (a parallel
+    # worker's messages reach the client through the leader)
+    cur.execute("SET client_min_messages = debug1")
+    cur.execute("SET trace_sort = on")
+    notices = {}
+    for name, clause, _ in INDEXES:
+        del conn.notices[:]
+        cur.execute(f"CREATE INDEX {name} ON pts {clause}")
+        notices[name] = [n.strip() for n in conn.notices]
+        log.info(f"{name}: {notices[name]}")
+    conn.close()
+    return notices
+
+
+def sort_participants(notices: list[str]) -> set[int]:
+    """
+    The participants of a parallel build's shared tuplesort, from trace_sort's
+    "... of worker N ..." lines. N is a participant number (tuplesort.c,
+    worker_get_identifier()), handed out to the leader, which takes part in the
+    scan, and to each launched worker. A GIN build that launches no worker backs
+    out to a serial build, which uses no shared tuplesort (gininsert.c,
+    _gin_begin_parallel()), so two participants mean the leader and at least one
+    worker that ran.
+    """
+    return {int(m.group(1)) for n in notices if (m := re.search(r"of worker (\d+)", n))}
+
+
 def test_index_build_readback(neon_simple_env: NeonEnv):
     """
-    GiST (sorted and buffered), SP-GiST and GIN (parallel since v18) builds use
-    Neon's unlogged-build path. Build them on a primary, then read them back from
-    a replica that replayed the build, a fresh compute (empty caches, so every
-    page comes from the pageserver), a replica started after the build, and a
-    branch.
+    GiST (sorted and buffered builds), SP-GiST and GIN (a parallel build since
+    18) indexes go through Neon's unlogged-build path. Build them on a primary,
+    show from the build's own messages that each build took the path it is
+    meant to (sorted, buffered, parallel with launched workers), then read each
+    index back, through a plan that scans it, from a replica that replayed the
+    build, a replica started after it, a fresh compute (empty caches, so every
+    page comes from the pageserver) and a branch.
     """
     env = neon_simple_env
     primary = env.endpoints.create_start(
@@ -96,8 +157,10 @@ def test_index_build_readback(neon_simple_env: NeonEnv):
 
     primary.safe_psql_many(
         [
-            "CREATE TABLE pts (i int, p point, a int[], t text) WITH (autovacuum_enabled = off)",
+            "CREATE TABLE pts (i int, p point, q point, a int[], t text) "
+            "WITH (autovacuum_enabled = off)",
             "INSERT INTO pts SELECT g, point(g % 1000, (g * 7) % 1000), "
+            "point(g % 1000, (g * 7) % 1000), "
             "array[g % 13, g % 101, 0], 'w' || (g % 97) || ' w' || (g % 89) "
             "FROM generate_series(1, 100000) g",
         ]
@@ -105,29 +168,22 @@ def test_index_build_readback(neon_simple_env: NeonEnv):
     expected = counts(primary, SEQ_ONLY)
     assert all(c > 0 for c in expected), expected
 
-    conn = primary.connect()
-    # keep only index_build()'s notices: neon's smgr floods DEBUG1 with its own,
-    # and psycopg2 keeps only the last 50 of them
-    conn.notices = BuildNotices()
-    cur = conn.cursor()
-    # index_build() reports the parallel workers it asks for at DEBUG1
-    cur.execute("SET client_min_messages = debug1")
-    workers = {}
-    for name, clause, _ in INDEXES:
-        del conn.notices[:]
-        cur.execute(f"CREATE INDEX {name} ON pts {clause}")
-        asked = [
-            int(m.group(1))
-            for n in conn.notices
-            if (m := re.search(r"with request for (\d+) parallel workers", n))
-        ]
-        workers[name] = max(asked, default=0)
-        log.info(f"{name}: {[n.strip() for n in conn.notices]}")
-    conn.close()
-    log.info(f"parallel workers requested per index build: {workers}")
+    notices = build_indexes(primary)
+    assert any("begin index sort" in n for n in notices["pts_gist"]), (
+        f"pts_gist: not a sorted build: {notices['pts_gist']}"
+    )
+    assert any("switched to buffered GiST build" in n for n in notices["pts_gist_box"]), (
+        f"pts_gist_box: not a buffered build: {notices['pts_gist_box']}"
+    )
     if int(env.pg_version) >= 18:
-        # parallel GIN builds are new in 18
-        assert workers["pts_gin"] > 0 and workers["pts_gin_text"] > 0, workers
+        # parallel GIN builds are new in 18: workers must have run, not only
+        # been asked for
+        for name in ("pts_gin", "pts_gin_text"):
+            participants = sort_participants(notices[name])
+            log.info(
+                f"{name}: parallel sort participants (leader + workers): {sorted(participants)}"
+            )
+            assert len(participants) >= 2, f"{name}: no parallel worker ran: {notices[name]}"
     check_readback(primary, expected, "primary")
 
     wait_replica_caughtup(primary, replica_before)
@@ -148,9 +204,11 @@ def test_index_build_readback(neon_simple_env: NeonEnv):
     check_readback(fresh, expected, "fresh compute")
     # write after the build: the indexes must stay usable from the pageserver's pages
     fresh.safe_psql(
-        "INSERT INTO pts SELECT g, point(500, 500), array[7, 0], 'w42' FROM generate_series(1, 1000) g"
+        "INSERT INTO pts SELECT g, point(500, 500), point(500, 500), array[7, 0], 'w42' "
+        "FROM generate_series(1, 1000) g"
     )
     expected_after_insert = counts(fresh, SEQ_ONLY)
+    check_plans(fresh, "fresh compute after insert")
     assert counts(fresh, INDEX_ONLY) == expected_after_insert
     fresh.stop()
 
