@@ -14,7 +14,7 @@
 // - ControlFileData: new `uint32 slru_pages_per_segment` and
 //   `uint32 data_checksum_version_init` (before data_checksum_version)
 //   (bindgen). See clear_data_checksum_version_init below.
-// - New XLOG record kinds (pg_control.h): XLOG_ASSIGN_LSN (0xC0, no data)
+// - New XLOG record kinds (pg_control.h): XLOG_ASSIGN_LSN (0xC0, a dummy int)
 //   and XLOG_LOGICAL_DECODING_STATUS_CHANGE (0xF0, one bool).
 // - XLOG_CHECKPOINT_REDO now carries xl_checkpoint_redo { int wal_level }
 //   (walrecord::v19::XlCheckpointRedo).

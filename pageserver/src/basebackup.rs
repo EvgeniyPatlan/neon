@@ -912,7 +912,8 @@ fn new_tar_header_dir(path: &str) -> anyhow::Result<Header> {
 /// i.e. the segments that the compute writes to first.
 // Task 5b: MultiXactOffset is 64 bits wide since 19 and an offsets page holds
 // 1024 offsets there, not MULTIXACT_OFFSETS_PER_PAGE. The offset is only
-// widened here so that 19 compiles.
+// widened here so that 19 compiles, and on 19 the offsets segment is refused
+// where 1024 and 2048 offsets per page would give different segments.
 #[allow(clippy::unnecessary_cast)]
 fn current_slru_segments(
     pg_version: PgMajorVersion,
@@ -927,6 +928,17 @@ fn current_slru_segments(
         )
     });
     let segno = |pageno: u32| pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
+    // Task 5b: below this nextMulti, 19's 1024 offsets per page and the
+    // 2048 used below both give offsets segment 0. Past it they differ, so
+    // fail rather than leave out the segment the compute writes first.
+    const V19_SAME_OFFSETS_SEGMENT_BELOW: u32 =
+        (BLCKSZ as u32 / 8) * pg_constants::SLRU_PAGES_PER_SEGMENT;
+    if pg_version >= PgMajorVersion::PG19 && next_multi >= V19_SAME_OFFSETS_SEGMENT_BELOW {
+        anyhow::bail!(
+            "basebackup multixact offsets: Postgres 19 not supported until Task 5b \
+             (nextMulti {next_multi})"
+        );
+    }
     Ok([
         (
             SlruKind::Clog,
@@ -941,4 +953,46 @@ fn current_slru_segments(
             segno((next_multi_offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64) as u32),
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use pageserver_api::reltag::SlruKind;
+    use postgres_ffi::PgMajorVersion;
+
+    use super::current_slru_segments;
+
+    fn v19_checkpoint(next_multi: u32) -> bytes::Bytes {
+        postgres_ffi::v19::CheckPoint {
+            nextMulti: next_multi,
+            ..Default::default()
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// Task 5b: on 19 the offsets segment is refused where 19's 1024 offsets
+    /// per page and the 2048 used here would name different segments.
+    #[test]
+    fn v19_current_slru_segments_fails_closed() {
+        let ok = current_slru_segments(PgMajorVersion::PG19, &v19_checkpoint(32767)).unwrap();
+        assert_eq!(ok[1], (SlruKind::MultiXactOffsets, 0));
+
+        let err = current_slru_segments(PgMajorVersion::PG19, &v19_checkpoint(32768))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("basebackup multixact offsets: Postgres 19 not supported until Task 5b"),
+            "{err}"
+        );
+
+        let v18 = postgres_ffi::v18::CheckPoint {
+            nextMulti: 70000,
+            ..Default::default()
+        }
+        .encode()
+        .unwrap();
+        let ok = current_slru_segments(PgMajorVersion::PG18, &v18).unwrap();
+        assert_eq!(ok[1], (SlruKind::MultiXactOffsets, 1));
+    }
 }

@@ -75,6 +75,19 @@ impl CheckPoint {
     }
 }
 
+/// Task 5b: refuses a multixact record on a Postgres 19 or later timeline,
+/// whose 64-bit MultiXactOffset is not handled yet.
+fn fail_closed_multixact_v19(pg_version: PgMajorVersion, what: &str) -> Result<(), WalIngestError> {
+    if pg_version >= PgMajorVersion::PG19 {
+        return Err(WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+            "{what} record of Postgres {pg_version}: 64-bit multixact offsets are not \
+             supported until Task 5b"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Temporary limitation of WAL lag warnings after attach
 ///
 /// After tenant attach, we want to limit WAL lag warnings because
@@ -1023,6 +1036,9 @@ impl WalIngest {
         xlrec: &XlMultiXactCreate,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
+        // Task 5b: the decoder refuses 19's multixact records; refuse here
+        // too rather than apply the 14-18 layout to a 19 timeline.
+        fail_closed_multixact_v19(modification.tline.pg_version, "XLOG_MULTIXACT_CREATE_ID")?;
         let offsets_per_page = pg_constants::MULTIXACT_OFFSETS_PER_PAGE as u32;
         let pageno = xlrec.mid / offsets_per_page;
         let segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
@@ -1215,6 +1231,8 @@ impl WalIngest {
         xlrec: &XlMultiXactTruncate,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
+        // Task 5b: see ingest_multixact_create.
+        fail_closed_multixact_v19(modification.tline.pg_version, "XLOG_MULTIXACT_TRUNCATE_ID")?;
         let (maxsegment, startsegment, endsegment) =
             enum_pgversion_dispatch!(&mut self.checkpoint, CheckPoint, cp, {
                 cp.oldestMulti = xlrec.end_trunc_off;
@@ -2990,6 +3008,43 @@ mod tests {
         Ok(())
     }
 
+    /// Task 5b: multixact records are refused on a 19 timeline until their
+    /// 64-bit offsets are handled, rather than applied with the 14-18 layout.
+    #[tokio::test]
+    async fn v19_multixact_ingest_fails_closed() -> Result<()> {
+        let (tenant, ctx) = TenantHarness::create("v19_multixact_ingest_fails_closed")
+            .await?
+            .load()
+            .await;
+        let tline = tenant
+            .create_test_timeline(TIMELINE_ID, Lsn(8), PgMajorVersion::PG19, &ctx)
+            .await?;
+        let mut walingest = init_walingest_test(&tline, &ctx).await?;
+
+        let err = ingest_test_multixact(&mut walingest, &tline, Lsn(0x20), (5, 16, 2), &ctx)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("XLOG_MULTIXACT_CREATE_ID"), "{err}");
+        assert!(err.contains("Task 5b"), "{err}");
+
+        let xlrec = XlMultiXactTruncate {
+            oldest_multi_db: 5,
+            start_trunc_off: 1,
+            end_trunc_off: 100,
+            start_trunc_memb: 0,
+            end_trunc_memb: 16,
+        };
+        let mut m = tline.begin_modification(Lsn(0x30));
+        let err = walingest
+            .ingest_multixact_truncate(&mut m, &xlrec, &ctx)
+            .await
+            .expect_err("19 truncate must be refused");
+        let err = format!("{:#}", anyhow::Error::from(err));
+        assert!(err.contains("XLOG_MULTIXACT_TRUNCATE_ID"), "{err}");
+        Ok(())
+    }
+
     /// 19's XLOG_LOGICAL_DECODING_STATUS_CHANGE (one bool) sets
     /// CheckPoint.logicalDecodingEnabled in the checkpoint the pageserver
     /// keeps, as xlog_redo() toggles the logical decoding status.
@@ -3084,7 +3139,8 @@ mod tests {
             &tline,
             pg_constants::XLOG_ASSIGN_LSN,
             Lsn(0x50),
-            Bytes::new(),
+            // XLogAssignLSN() writes a dummy int.
+            Bytes::copy_from_slice(&0i32.to_le_bytes()),
             &ctx,
         )
         .await?;

@@ -1008,11 +1008,17 @@ impl MetadataRecord {
                 },
             ))));
         } else if info == pg_constants::XLOG_MULTIXACT_CREATE_ID {
+            // Task 5b: since 19 a MultiXactOffset is 64 bits wide and the
+            // record has another layout (walrecord::v19). Decoding it with the
+            // 14-18 layout would write wrong offsets and members, so refuse it.
+            fail_closed_multixact_v19(pg_version, "XLOG_MULTIXACT_CREATE_ID")?;
             let xlrec = XlMultiXactCreate::decode(buf);
             return Ok(Some(MetadataRecord::MultiXact(MultiXactRecord::Create(
                 xlrec,
             ))));
         } else if info == pg_constants::XLOG_MULTIXACT_TRUNCATE_ID {
+            // Task 5b: see XLOG_MULTIXACT_CREATE_ID above.
+            fail_closed_multixact_v19(pg_version, "XLOG_MULTIXACT_TRUNCATE_ID")?;
             let xlrec = XlMultiXactTruncate::decode(buf);
             return Ok(Some(MetadataRecord::MultiXact(MultiXactRecord::Truncate(
                 xlrec,
@@ -1056,7 +1062,13 @@ impl MetadataRecord {
             // XLOG_LOGICAL_DECODING_STATUS_CHANGE.
             let expected_len = match info {
                 pg_constants::XLOG_ASSIGN_LSN => {
-                    check_xlog_data_len("XLOG_ASSIGN_LSN", decoded, buf, 0)?;
+                    // XLogAssignLSN() registers `int dummy = 0`.
+                    check_xlog_data_len(
+                        "XLOG_ASSIGN_LSN",
+                        decoded,
+                        buf,
+                        std::mem::size_of::<i32>(),
+                    )?;
                     // Nothing for the pageserver to do.
                     return Ok(None);
                 }
@@ -1370,6 +1382,17 @@ fn check_prune_vm_block(decoded: &DecodedWALRecord, xlrec_flags: u16) -> anyhow:
             heap_blk.rnode_relnode
         )));
     }
+    Ok(())
+}
+
+/// Task 5b: refuses a multixact record of Postgres 19 or later, whose 64-bit
+/// MultiXactOffset layout is not decoded yet.
+fn fail_closed_multixact_v19(pg_version: PgMajorVersion, what: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        pg_version < PgMajorVersion::PG19,
+        "{what} record of Postgres {pg_version}: 64-bit multixact offsets are not \
+         supported until Task 5b"
+    );
     Ok(())
 }
 

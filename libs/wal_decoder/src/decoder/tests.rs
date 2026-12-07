@@ -803,19 +803,102 @@ fn v19_checkpoint_redo_carries_wal_level() {
     assert!(err.contains("XLOG_CHECKPOINT_REDO"), "{err}");
 }
 
-/// XLOG_ASSIGN_LSN has no data and changes nothing (xlog_redo()); the
-/// decoder does not pass it on.
+/// XLOG_ASSIGN_LSN carries a dummy int, as XLogAssignLSN() writes it, and
+/// changes nothing (xlog_redo()); the decoder does not pass it on.
 #[test]
 fn v19_assign_lsn_is_dropped() {
+    // XLogAssignLSN(): int dummy = 0; XLogRegisterData(&dummy, sizeof(dummy))
     let rec = record(
         pg_constants::RM_XLOG_ID,
         pg_constants::XLOG_ASSIGN_LSN,
         &[],
-        &[],
+        &0i32.to_le_bytes(),
     );
     let interpreted = decode_full(PG19, rec).unwrap();
     assert!(interpreted.metadata_record.is_none());
     assert!(batch_values(&interpreted).is_empty());
+
+    // Any other size is a format we don't know. (A record cannot be empty:
+    // only XLOG_SWITCH may have no content.)
+    let bad = record(
+        pg_constants::RM_XLOG_ID,
+        pg_constants::XLOG_ASSIGN_LSN,
+        &[],
+        &[0; 8],
+    );
+    let err = err_of(PG19, bad);
+    assert!(err.contains("XLOG_ASSIGN_LSN"), "{err}");
+}
+
+/// xl_multixact_create of 19 (64-bit MultiXactOffset): mid, 4 bytes of
+/// padding, moff, nmembers, then the members (xid, status).
+fn v19_multixact_create_main() -> Vec<u8> {
+    let mut m = BytesMut::new();
+    m.put_u32_le(5); // mid
+    m.put_u32_le(0); // padding
+    m.put_u64_le(0x1_0000_0010); // moff, above u32::MAX
+    m.put_i32_le(2); // nmembers
+    for xid in [1000u32, 1001] {
+        m.put_u32_le(xid);
+        m.put_u32_le(1); // MultiXactStatusForShare
+    }
+    m.to_vec()
+}
+
+/// Task 5b: until 19's 64-bit multixact records are decoded, they are
+/// refused instead of being read with the 14-18 layout.
+#[test]
+fn v19_multixact_create_fails_closed() {
+    let rec = record(
+        pg_constants::RM_MULTIXACT_ID,
+        pg_constants::XLOG_MULTIXACT_CREATE_ID,
+        &[],
+        &v19_multixact_create_main(),
+    );
+    let err = err_of(PG19, rec);
+    assert!(err.contains("XLOG_MULTIXACT_CREATE_ID"), "{err}");
+    assert!(err.contains("Task 5b"), "{err}");
+}
+
+#[test]
+fn v19_multixact_truncate_fails_closed() {
+    // xl_multixact_truncate of 19: oldestMultiDB, oldestMulti, oldestOffset (u64)
+    let mut m = BytesMut::new();
+    m.put_u32_le(5);
+    m.put_u32_le(100);
+    m.put_u64_le(0x1_0000_0000);
+    let rec = record(
+        pg_constants::RM_MULTIXACT_ID,
+        pg_constants::XLOG_MULTIXACT_TRUNCATE_ID,
+        &[],
+        &m,
+    );
+    let err = err_of(PG19, rec);
+    assert!(err.contains("XLOG_MULTIXACT_TRUNCATE_ID"), "{err}");
+    assert!(err.contains("Task 5b"), "{err}");
+}
+
+/// The 14-18 multixact records still decode with their 32-bit layout.
+#[test]
+fn pg18_multixact_create_still_decodes() {
+    let mut m = BytesMut::new();
+    m.put_u32_le(5); // mid
+    m.put_u32_le(16); // moff
+    m.put_i32_le(1); // nmembers
+    m.put_u32_le(1000);
+    m.put_u32_le(1);
+    let rec = record(
+        pg_constants::RM_MULTIXACT_ID,
+        pg_constants::XLOG_MULTIXACT_CREATE_ID,
+        &[],
+        &m,
+    );
+    match decode(PgMajorVersion::PG18, rec).unwrap() {
+        Some(MetadataRecord::MultiXact(MultiXactRecord::Create(c))) => {
+            assert_eq!((c.mid, c.moff, c.nmembers), (5, 16, 1));
+        }
+        _ => panic!("expected MultiXact Create"),
+    }
 }
 
 #[test]
