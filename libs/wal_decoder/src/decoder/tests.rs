@@ -934,3 +934,46 @@ fn v19_dbase_create_file_copy() {
         _ => panic!("expected DbaseCreate"),
     }
 }
+
+/// Since 19 a members page follows a 64-bit offset. The pageserver numbers SLRU pages
+/// with 32 bits, so a ZERO_PAGE record past that is refused, naming the record, rather
+/// than wrapped onto an old, possibly live, page.
+#[test]
+fn v19_multixact_zero_page_above_u32_refused() {
+    let zero_page = |info: u8, pageno: u64| {
+        record(
+            pg_constants::RM_MULTIXACT_ID,
+            info,
+            &[],
+            &pageno.to_le_bytes(),
+        )
+    };
+    let err = err_of(
+        PG19,
+        zero_page(pg_constants::XLOG_MULTIXACT_ZERO_MEM_PAGE, 1 << 32),
+    );
+    assert!(err.contains("XLOG_MULTIXACT_ZERO_MEM_PAGE"), "{err}");
+    assert!(err.contains("4294967296"), "{err}");
+    let err = err_of(
+        PG19,
+        zero_page(pg_constants::XLOG_MULTIXACT_ZERO_OFF_PAGE, 1 << 32),
+    );
+    assert!(err.contains("XLOG_MULTIXACT_ZERO_OFF_PAGE"), "{err}");
+
+    let last = u32::MAX as u64;
+    match decode(
+        PG19,
+        zero_page(pg_constants::XLOG_MULTIXACT_ZERO_MEM_PAGE, last),
+    )
+    .unwrap()
+    {
+        Some(MetadataRecord::MultiXact(MultiXactRecord::ZeroPage(z))) => {
+            assert_eq!(
+                z.slru_kind,
+                pageserver_api::reltag::SlruKind::MultiXactMembers
+            );
+            assert_eq!((z.segno, z.rpageno), (u32::MAX / 32, 31));
+        }
+        _ => panic!("expected MultiXact ZeroPage"),
+    }
+}

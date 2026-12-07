@@ -892,13 +892,7 @@ impl MetadataRecord {
             let pageno = if pg_version < PgMajorVersion::PG17 {
                 buf.get_u32_le()
             } else {
-                // An int64 since 17. Since 19 the members page follows a 64-bit offset,
-                // past what the pageserver's u32 SLRU page numbers hold beyond ~7e12
-                // members: refuse that rather than wrap it.
-                let pageno = buf.get_u64_le();
-                u32::try_from(pageno).map_err(|_| {
-                    anyhow::anyhow!("multixact ZERO_PAGE record: page number {pageno} above u32")
-                })?
+                buf.get_u64_le() as u32
             };
             let segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
             let rpageno = pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
@@ -995,7 +989,18 @@ impl MetadataRecord {
             let pageno = if pg_version < PgMajorVersion::PG17 {
                 buf.get_u32_le()
             } else {
-                buf.get_u64_le() as u32
+                // An int64 since 17. Since 19 a members page follows a 64-bit offset and
+                // passes the pageserver's u32 SLRU page numbers beyond ~7e12 members:
+                // refuse that rather than zero a wrapped-around, possibly live, page.
+                let pageno = buf.get_u64_le();
+                u32::try_from(pageno).map_err(|_| {
+                    let what = if info == pg_constants::XLOG_MULTIXACT_ZERO_OFF_PAGE {
+                        "XLOG_MULTIXACT_ZERO_OFF_PAGE"
+                    } else {
+                        "XLOG_MULTIXACT_ZERO_MEM_PAGE"
+                    };
+                    anyhow::anyhow!("{what} record: page number {pageno} does not fit in u32")
+                })?
             };
             let segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
             let rpageno = pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
