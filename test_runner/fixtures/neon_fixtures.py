@@ -3531,6 +3531,15 @@ class VanillaPostgres(PgProtocol):
     def configure(self, options: list[str]):
         """Append lines into postgresql.conf file."""
         assert not self.running
+        # Since 18 the neon extension refuses to start unless io_method=sync,
+        # which compute_ctl writes for every endpoint. Do the same for a
+        # vanilla server that preloads neon, unless the caller sets io_method.
+        if (
+            int(self.pg_bin.pg_version) >= 18
+            and any("shared_preload_libraries" in o and "neon" in o for o in options)
+            and not any("io_method" in o for o in options)
+        ):
+            options = [*options, "io_method = sync"]
         with open(os.path.join(self.pgdatadir, "postgresql.conf"), "a") as conf_file:
             conf_file.write("\n".join(options))
             conf_file.write("\n")

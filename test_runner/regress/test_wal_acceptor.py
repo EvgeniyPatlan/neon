@@ -690,6 +690,10 @@ class ProposerPostgres(PgProtocol):
                 f"listen_addresses = '{self.listen_addr}'\n",
                 f"port = '{self.port}'\n",
             ]
+            # since 18 the neon extension refuses to start unless
+            # io_method=sync, which compute_ctl writes for every endpoint
+            if int(self.pg_bin.pg_version) >= 18:
+                cfg.append("io_method = sync\n")
 
             f.writelines(cfg)
 
