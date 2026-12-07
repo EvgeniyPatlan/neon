@@ -230,6 +230,7 @@ macro_rules! enum_pgversion {
     };
 }
 
+pub mod multixact;
 pub mod pg_constants;
 pub mod relfile_utils;
 pub mod walrecord;
@@ -290,6 +291,18 @@ pub fn generate_pg_control(
         pgv::xlog_utils::generate_pg_control(pg_control_bytes, checkpoint_bytes, lsn),
         anyhow::bail!("Unknown version {}", pg_version)
     )
+}
+
+/// Checks that a control file of `pg_version` describes a layout the pageserver supports:
+/// since 19 that is its slru_pages_per_segment.
+pub fn check_control_file(
+    pg_control_bytes: &[u8],
+    pg_version: PgMajorVersion,
+) -> anyhow::Result<()> {
+    dispatch_pgversion!(pg_version, {
+        let pg_control = pgv::ControlFileData::decode(pg_control_bytes)?;
+        pgv::bindings::check_slru_pages_per_segment(&pg_control)
+    })
 }
 
 // PG timeline is always 1, changing it doesn't have any useful meaning in Neon.
@@ -478,6 +491,55 @@ mod v19_tests {
             offset_of!(ControlFileData, checkPointCopy) + size_of::<CheckPoint>(),
             offset_of!(ControlFileData, unloggedLSN)
         );
+    }
+
+    /// Since 19 the members of a multixact are addressed by a 64-bit offset; the members
+    /// pages are laid out as before, so the arithmetic is the same, done in 64 bits.
+    #[test]
+    fn v19_member_offsets_above_u32_max() {
+        use super::v19::nonrelfile_utils::*;
+        // The 32-bit results are unchanged
+        assert_eq!(mx_offset_to_member_segment(u32::MAX as u64), 82040);
+        assert_eq!(mx_offset_to_member_offset(u32::MAX as u64), 5176);
+        // 0x1_0000_0400 is on members page 2625286 (segment 82040, block 6)
+        let off: u64 = 0x1_0000_0400;
+        assert_eq!(mx_offset_to_member_segment(off), 82040);
+        assert_eq!(mx_offset_to_flags_offset(off), 2120);
+        assert_eq!(mx_offset_to_flags_bitshift(off), 0);
+        assert_eq!(mx_offset_to_member_offset(off), 2124);
+        assert_eq!(mx_offset_to_flags_bitshift(off + 1), 8);
+        assert_eq!(mx_offset_to_member_offset(off + 1), 2128);
+    }
+
+    fn v19_pg_control(slru_pages_per_segment: u32) -> bytes::Bytes {
+        ControlFileData {
+            pg_control_version: 1905,
+            slru_pages_per_segment,
+            ..Default::default()
+        }
+        .encode()
+    }
+
+    /// 19 records SLRU_PAGES_PER_SEGMENT in pg_control. The pageserver's SLRU keys and
+    /// segment files assume 32, so another value is refused with an error naming it.
+    #[test]
+    fn v19_slru_pages_per_segment_must_be_32() {
+        let checkpoint = CheckPoint::default().encode().unwrap();
+        let lsn = utils::lsn::Lsn(0x0100_0028);
+        let pg19 = super::PgMajorVersion::PG19;
+
+        super::generate_pg_control(&v19_pg_control(32), &checkpoint, lsn, pg19).unwrap();
+        super::check_control_file(&v19_pg_control(32), pg19).unwrap();
+
+        let err = super::generate_pg_control(&v19_pg_control(16), &checkpoint, lsn, pg19)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("slru_pages_per_segment"), "{err}");
+        assert!(err.contains("16"), "{err}");
+        let err = super::check_control_file(&v19_pg_control(64), pg19)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("slru_pages_per_segment"), "{err}");
     }
 
     #[test]

@@ -27,6 +27,7 @@ use pageserver_api::keyspace::{KeySpaceRandomAccum, SparseKeySpace};
 use pageserver_api::models::RelSizeMigration;
 use pageserver_api::reltag::{BlockNumber, RelTag, SlruKind};
 use pageserver_api::shard::ShardIdentity;
+use postgres_ffi::multixact::{mx_offset_entry_size, mx_offset_to_entry, mx_offset_to_page};
 use postgres_ffi::{BLCKSZ, PgMajorVersion, TransactionId, dispatch_pgversion, pg_constants};
 use postgres_ffi_types::forknum::{FSM_FORKNUM, VISIBILITYMAP_FORKNUM};
 use postgres_ffi_types::{Oid, RepOriginId, TimestampTz};
@@ -3215,7 +3216,9 @@ pub(crate) struct NextMultiXactOffset {
     segno: u32,
     blknum: BlockNumber,
     entry_off: usize,
-    value: u32,
+    /// The entry is 4 bytes wide up to Postgres 18 and 8 bytes wide since 19.
+    entry_size: usize,
+    value: u64,
 }
 
 impl NextMultiXactOffset {
@@ -3227,17 +3230,11 @@ impl NextMultiXactOffset {
         if !sets_next_multixact_offset(pg_version) {
             return Ok(None);
         }
-        // Task 5b: since 19 an offsets entry is 8 bytes (1024 per page) and
-        // the offset is 64 bits wide. Until 5b ports this, leave the entry of
-        // a 19 timeline alone rather than write a 4-byte value into it.
-        if pg_version >= PgMajorVersion::PG19 {
-            return Ok(None);
-        }
+        // nextMultiOffset is 32 bits wide up to Postgres 18 and 64 bits wide since 19
         #[allow(clippy::unnecessary_cast)]
         let (next_multi, next_offset) = dispatch_pgversion!(pg_version, {
             let checkpoint = pgv::CheckPoint::decode(checkpoint)?;
-            // Task 5b: only reached for 14-18, where the offset is 32 bits.
-            (checkpoint.nextMulti, checkpoint.nextMultiOffset as u32)
+            (checkpoint.nextMulti, checkpoint.nextMultiOffset as u64)
         });
         // No multixids have been created yet.
         if next_multi == pg_constants::FIRST_MULTIXACT_ID && next_offset == 0 {
@@ -3245,15 +3242,16 @@ impl NextMultiXactOffset {
         }
 
         // Skip over invalid multixid 0 and offset 0, like RecordNewMultiXact() does.
-        let mid = next_multi.max(pg_constants::FIRST_MULTIXACT_ID);
+        let mid = next_multi.max(pg_constants::FIRST_MULTIXACT_ID) as u64;
         let value = next_offset.max(1);
 
-        let per_page = pg_constants::MULTIXACT_OFFSETS_PER_PAGE as u32;
-        let pageno = mid / per_page;
+        let pageno = mx_offset_to_page(pg_version, mid);
+        let entry_size = mx_offset_entry_size(pg_version);
         Ok(Some(Self {
             segno: pageno / pg_constants::SLRU_PAGES_PER_SEGMENT,
             blknum: pageno % pg_constants::SLRU_PAGES_PER_SEGMENT,
-            entry_off: (mid % per_page) as usize * 4,
+            entry_off: mx_offset_to_entry(pg_version, mid) as usize * entry_size,
+            entry_size,
             value,
         }))
     }
@@ -3263,9 +3261,13 @@ impl NextMultiXactOffset {
         if kind != SlruKind::MultiXactOffsets || segno != self.segno || blknum != self.blknum {
             return;
         }
-        let entry = &mut block[self.entry_off..self.entry_off + 4];
-        if LittleEndian::read_u32(entry) == 0 {
-            LittleEndian::write_u32(entry, self.value);
+        let entry = &mut block[self.entry_off..self.entry_off + self.entry_size];
+        if self.entry_size == 8 {
+            if LittleEndian::read_u64(entry) == 0 {
+                LittleEndian::write_u64(entry, self.value);
+            }
+        } else if LittleEndian::read_u32(entry) == 0 {
+            LittleEndian::write_u32(entry, self.value as u32);
         }
     }
 }
@@ -3414,7 +3416,7 @@ mod tests {
     fn next_multixact_offset_fixup() -> anyhow::Result<()> {
         use postgres_ffi::v17::CheckPoint;
 
-        let per_page = pg_constants::MULTIXACT_OFFSETS_PER_PAGE as u32;
+        let per_page = pg_constants::multixact_offsets_per_page(PgMajorVersion::PG18);
         let encode = |next_multi: u32, next_offset: u32| -> anyhow::Result<Bytes> {
             let mut checkpoint = CheckPoint::decode(&[0u8; size_of::<CheckPoint>()])?;
             checkpoint.nextMulti = next_multi;
@@ -3464,6 +3466,62 @@ mod tests {
         fixup.apply(offsets, 0, 0, &mut page);
         assert_eq!(LittleEndian::read_u32(&page[4..8]), 1);
 
+        Ok(())
+    }
+
+    /// On 19 the entry is 8 bytes, 1024 to a page, and the next offset from the
+    /// checkpoint is 64 bits wide: above u32::MAX it is written whole.
+    #[test]
+    fn next_multixact_offset_fixup_v19() -> anyhow::Result<()> {
+        use postgres_ffi::v19::CheckPoint;
+
+        let encode = |next_multi: u32, next_offset: u64| -> anyhow::Result<Bytes> {
+            let checkpoint = CheckPoint {
+                nextMulti: next_multi,
+                nextMultiOffset: next_offset,
+                ..Default::default()
+            };
+            Ok(checkpoint.encode()?)
+        };
+        let offsets = SlruKind::MultiXactOffsets;
+        let pg19 = PgMajorVersion::PG19;
+
+        // Nothing to do in a cluster that hasn't created any multixids yet
+        let cp = encode(pg_constants::FIRST_MULTIXACT_ID, 0)?;
+        assert!(NextMultiXactOffset::from_checkpoint(pg19, &cp)?.is_none());
+
+        // Multixid 10 starts at offset 0x1_0000_0400: entry 10 of the first page
+        let value: u64 = 0x1_0000_0400;
+        let cp = encode(10, value)?;
+        let fixup = NextMultiXactOffset::from_checkpoint(pg19, &cp)?.unwrap();
+        let mut page = vec![0u8; BLCKSZ as usize];
+        fixup.apply(offsets, 0, 1, &mut page);
+        assert!(page.iter().all(|b| *b == 0), "only the right page");
+        fixup.apply(offsets, 0, 0, &mut page);
+        assert_eq!(LittleEndian::read_u64(&page[80..88]), value);
+        assert!(page[..80].iter().chain(&page[88..]).all(|b| *b == 0));
+        // An entry that's already set is left alone, even if only its high half is set
+        let mut page = vec![0u8; BLCKSZ as usize];
+        LittleEndian::write_u64(&mut page[80..88], 0x2_0000_0000);
+        fixup.apply(offsets, 0, 0, &mut page);
+        assert_eq!(LittleEndian::read_u64(&page[80..88]), 0x2_0000_0000);
+
+        // Multixid 33797 is entry 5 of page 33: segment 1, block 1 (with 2048 entries a
+        // page it would be page 16 of segment 0)
+        let cp = encode(33 * 1024 + 5, value)?;
+        let fixup = NextMultiXactOffset::from_checkpoint(pg19, &cp)?.unwrap();
+        let mut page = vec![0u8; BLCKSZ as usize];
+        fixup.apply(offsets, 0, 16, &mut page);
+        assert!(page.iter().all(|b| *b == 0));
+        fixup.apply(offsets, 1, 1, &mut page);
+        assert_eq!(LittleEndian::read_u64(&page[40..48]), value);
+
+        // Multixid 0 is skipped over after wraparound; offset 0 means 1
+        let cp = encode(0, 0)?;
+        let fixup = NextMultiXactOffset::from_checkpoint(pg19, &cp)?.unwrap();
+        let mut page = vec![0u8; BLCKSZ as usize];
+        fixup.apply(offsets, 0, 0, &mut page);
+        assert_eq!(LittleEndian::read_u64(&page[8..16]), 1);
         Ok(())
     }
 

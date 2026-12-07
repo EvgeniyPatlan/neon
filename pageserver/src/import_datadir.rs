@@ -46,6 +46,7 @@ pub struct ControlFileInfo {
 
 impl ControlFileInfo {
     pub fn decode(buf: &[u8], pg_version: PgMajorVersion) -> Result<Self> {
+        postgres_ffi::check_control_file(buf, pg_version)?;
         dispatch_pgversion!(pg_version, {
             let cf = pgv::ControlFileData::decode(buf)?;
             Ok(ControlFileInfo {

@@ -845,23 +845,28 @@ fn v19_multixact_create_main() -> Vec<u8> {
     m.to_vec()
 }
 
-/// Task 5b: until 19's 64-bit multixact records are decoded, they are
-/// refused instead of being read with the 14-18 layout.
+/// 19's CREATE_ID decodes with its 64-bit layout, offset above u32::MAX included.
 #[test]
-fn v19_multixact_create_fails_closed() {
+fn v19_multixact_create_decodes_64bit_offset() {
     let rec = record(
         pg_constants::RM_MULTIXACT_ID,
         pg_constants::XLOG_MULTIXACT_CREATE_ID,
         &[],
         &v19_multixact_create_main(),
     );
-    let err = err_of(PG19, rec);
-    assert!(err.contains("XLOG_MULTIXACT_CREATE_ID"), "{err}");
-    assert!(err.contains("Task 5b"), "{err}");
+    match decode(PG19, rec).unwrap() {
+        Some(MetadataRecord::MultiXact(MultiXactRecord::Create64(c))) => {
+            assert_eq!((c.mid, c.moff, c.nmembers), (5, 0x1_0000_0010, 2));
+            let members: Vec<(u32, u32)> = c.members.iter().map(|m| (m.xid, m.status)).collect();
+            assert_eq!(members, vec![(1000, 1), (1001, 1)]);
+        }
+        _ => panic!("expected MultiXact Create64"),
+    }
 }
 
+/// 19's TRUNCATE_ID names the oldest multixact and members offset that are kept.
 #[test]
-fn v19_multixact_truncate_fails_closed() {
+fn v19_multixact_truncate_decodes_64bit_offset() {
     // xl_multixact_truncate of 19: oldestMultiDB, oldestMulti, oldestOffset (u64)
     let mut m = BytesMut::new();
     m.put_u32_le(5);
@@ -873,9 +878,15 @@ fn v19_multixact_truncate_fails_closed() {
         &[],
         &m,
     );
-    let err = err_of(PG19, rec);
-    assert!(err.contains("XLOG_MULTIXACT_TRUNCATE_ID"), "{err}");
-    assert!(err.contains("Task 5b"), "{err}");
+    match decode(PG19, rec).unwrap() {
+        Some(MetadataRecord::MultiXact(MultiXactRecord::Truncate64(t))) => {
+            assert_eq!(
+                (t.oldest_multi_db, t.oldest_multi, t.oldest_offset),
+                (5, 100, 0x1_0000_0000)
+            );
+        }
+        _ => panic!("expected MultiXact Truncate64"),
+    }
 }
 
 /// The 14-18 multixact records still decode with their 32-bit layout.

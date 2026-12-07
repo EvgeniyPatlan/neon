@@ -20,6 +20,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use fail::fail_point;
 use pageserver_api::key::{Key, rel_block_to_key};
 use pageserver_api::reltag::{RelTag, SlruKind};
+use postgres_ffi::multixact::{members_segment_name, mx_offset_to_page};
 use postgres_ffi::pg_constants::{PG_HBA, PGDATA_SPECIAL_FILES};
 use postgres_ffi::{
     BLCKSZ, PG_TLI, PgMajorVersion, RELSEG_SIZE, WAL_SEGMENT_SIZE, XLogFileName,
@@ -226,6 +227,18 @@ where
     io_concurrency: IoConcurrency,
 }
 
+/// The path of an SLRU segment file in the data directory. Postgres 19 numbers the
+/// segments of the multixact members SLRU with 64 bits and names them with fifteen hex
+/// digits (`long_segment_names`); every other segment, and every segment of an earlier
+/// version, has four.
+fn slru_segment_name(pg_version: PgMajorVersion, kind: SlruKind, segno: u32) -> String {
+    if kind == SlruKind::MultiXactMembers {
+        format!("{kind}/{}", members_segment_name(pg_version, segno))
+    } else {
+        format!("{kind}/{segno:>04X}")
+    }
+}
+
 /// A sink that accepts SLRU blocks ordered by key and forwards
 /// full segments to the archive.
 struct SlruSegmentsBuilder<'a, 'b, W>
@@ -237,6 +250,7 @@ where
     current_segment: Option<(SlruKind, u32)>,
     total_blocks: usize,
     next_multixact_offset: Option<NextMultiXactOffset>,
+    pg_version: PgMajorVersion,
 }
 
 impl<'a, 'b, W> SlruSegmentsBuilder<'a, 'b, W>
@@ -246,6 +260,7 @@ where
     fn new(
         ar: &'a mut Builder<&'b mut W>,
         next_multixact_offset: Option<NextMultiXactOffset>,
+        pg_version: PgMajorVersion,
     ) -> Self {
         Self {
             ar,
@@ -253,6 +268,7 @@ where
             current_segment: None,
             total_blocks: 0,
             next_multixact_offset,
+            pg_version,
         }
     }
 
@@ -310,7 +326,7 @@ where
     async fn flush(&mut self) -> Result<(), BasebackupError> {
         let nblocks = self.buf.len() / BLCKSZ as usize;
         let (kind, segno) = self.current_segment.take().unwrap();
-        let segname = format!("{kind}/{segno:>04X}");
+        let segname = slru_segment_name(self.pg_version, kind, segno);
         let header = new_tar_header(&segname, self.buf.len() as u64)?;
         self.ar
             .append(&header, self.buf.as_slice())
@@ -416,7 +432,8 @@ where
             let next_multixact_offset =
                 NextMultiXactOffset::from_checkpoint(pgversion, &checkpoint_bytes)
                     .context("failed to decode checkpoint")?;
-            let mut slru_builder = SlruSegmentsBuilder::new(&mut self.ar, next_multixact_offset);
+            let mut slru_builder =
+                SlruSegmentsBuilder::new(&mut self.ar, next_multixact_offset, pgversion);
 
             for part in slru_partitions.parts {
                 let query = VersionedKeySpaceQuery::uniform(part, self.lsn);
@@ -453,7 +470,7 @@ where
                     .timeline
                     .get_slru_segment(kind, segno, self.lsn, self.ctx)
                     .await?;
-                let segname = format!("{kind}/{segno:>04X}");
+                let segname = slru_segment_name(pgversion, kind, segno);
                 let header = new_tar_header(&segname, segment.len() as u64)?;
                 self.ar
                     .append(&header, segment.as_ref())
@@ -910,15 +927,12 @@ fn new_tar_header_dir(path: &str) -> anyhow::Result<Header> {
 
 /// The SLRU segments that the next XID, multixid and multixact member go to,
 /// i.e. the segments that the compute writes to first.
-// Task 5b: MultiXactOffset is 64 bits wide since 19 and an offsets page holds
-// 1024 offsets there, not MULTIXACT_OFFSETS_PER_PAGE. The offset is only
-// widened here so that 19 compiles, and on 19 the offsets segment is refused
-// where 1024 and 2048 offsets per page would give different segments.
-#[allow(clippy::unnecessary_cast)]
 fn current_slru_segments(
     pg_version: PgMajorVersion,
     checkpoint: &[u8],
 ) -> anyhow::Result<[(SlruKind, u32); 3]> {
+    // nextMultiOffset is 32 bits wide up to Postgres 18 and 64 bits wide since 19
+    #[allow(clippy::unnecessary_cast)]
     let (next_xid, next_multi, next_multi_offset) = dispatch_pgversion!(pg_version, {
         let checkpoint = pgv::CheckPoint::decode(checkpoint)?;
         (
@@ -928,17 +942,9 @@ fn current_slru_segments(
         )
     });
     let segno = |pageno: u32| pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
-    // Task 5b: below this nextMulti, 19's 1024 offsets per page and the
-    // 2048 used below both give offsets segment 0. Past it they differ, so
-    // fail rather than leave out the segment the compute writes first.
-    const V19_SAME_OFFSETS_SEGMENT_BELOW: u32 =
-        (BLCKSZ as u32 / 8) * pg_constants::SLRU_PAGES_PER_SEGMENT;
-    if pg_version >= PgMajorVersion::PG19 && next_multi >= V19_SAME_OFFSETS_SEGMENT_BELOW {
-        anyhow::bail!(
-            "basebackup multixact offsets: Postgres 19 not supported until Task 5b \
-             (nextMulti {next_multi})"
-        );
-    }
+    let members_page = next_multi_offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64;
+    let members_page = u32::try_from(members_page)
+        .with_context(|| format!("nextMultiOffset {next_multi_offset}: members page above u32"))?;
     Ok([
         (
             SlruKind::Clog,
@@ -946,12 +952,9 @@ fn current_slru_segments(
         ),
         (
             SlruKind::MultiXactOffsets,
-            segno(next_multi / pg_constants::MULTIXACT_OFFSETS_PER_PAGE as u32),
+            segno(mx_offset_to_page(pg_version, next_multi as u64)),
         ),
-        (
-            SlruKind::MultiXactMembers,
-            segno((next_multi_offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64) as u32),
-        ),
+        (SlruKind::MultiXactMembers, segno(members_page)),
     ])
 }
 
@@ -962,37 +965,58 @@ mod tests {
 
     use super::current_slru_segments;
 
-    fn v19_checkpoint(next_multi: u32) -> bytes::Bytes {
+    fn v19_checkpoint(next_multi: u32, next_multi_offset: u64) -> bytes::Bytes {
         postgres_ffi::v19::CheckPoint {
             nextMulti: next_multi,
+            nextMultiOffset: next_multi_offset,
             ..Default::default()
         }
         .encode()
         .unwrap()
     }
 
-    /// Task 5b: on 19 the offsets segment is refused where 19's 1024 offsets
-    /// per page and the 2048 used here would name different segments.
+    /// On 19 an offsets page holds 1024 entries, so the next multixid's offsets segment
+    /// changes every 32768 multixids; the members segment follows the 64-bit offset.
     #[test]
-    fn v19_current_slru_segments_fails_closed() {
-        let ok = current_slru_segments(PgMajorVersion::PG19, &v19_checkpoint(32767)).unwrap();
-        assert_eq!(ok[1], (SlruKind::MultiXactOffsets, 0));
-
-        let err = current_slru_segments(PgMajorVersion::PG19, &v19_checkpoint(32768))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("basebackup multixact offsets: Postgres 19 not supported until Task 5b"),
-            "{err}"
-        );
+    fn v19_current_slru_segments() {
+        let pg19 = PgMajorVersion::PG19;
+        let segs = current_slru_segments(pg19, &v19_checkpoint(32767, 0)).unwrap();
+        assert_eq!(segs[1], (SlruKind::MultiXactOffsets, 0));
+        let segs = current_slru_segments(pg19, &v19_checkpoint(32768, 0)).unwrap();
+        assert_eq!(segs[1], (SlruKind::MultiXactOffsets, 1));
+        let segs = current_slru_segments(pg19, &v19_checkpoint(70000, 0x1_0000_0400)).unwrap();
+        assert_eq!(segs[1], (SlruKind::MultiXactOffsets, 2));
+        // 0x1_0000_0400 / 1636 members a page = page 2625286, segment 82040
+        assert_eq!(segs[2], (SlruKind::MultiXactMembers, 82040));
 
         let v18 = postgres_ffi::v18::CheckPoint {
             nextMulti: 70000,
+            nextMultiOffset: u32::MAX,
             ..Default::default()
         }
         .encode()
         .unwrap();
-        let ok = current_slru_segments(PgMajorVersion::PG18, &v18).unwrap();
-        assert_eq!(ok[1], (SlruKind::MultiXactOffsets, 1));
+        let segs = current_slru_segments(PgMajorVersion::PG18, &v18).unwrap();
+        assert_eq!(segs[1], (SlruKind::MultiXactOffsets, 1));
+        assert_eq!(segs[2], (SlruKind::MultiXactMembers, 82040));
+    }
+
+    #[test]
+    fn slru_segment_names() {
+        use super::slru_segment_name;
+        let (pg18, pg19) = (PgMajorVersion::PG18, PgMajorVersion::PG19);
+        assert_eq!(
+            slru_segment_name(pg19, SlruKind::MultiXactMembers, 0x14078),
+            "pg_multixact/members/000000000014078"
+        );
+        assert_eq!(
+            slru_segment_name(pg18, SlruKind::MultiXactMembers, 0x14078),
+            "pg_multixact/members/14078"
+        );
+        assert_eq!(
+            slru_segment_name(pg19, SlruKind::MultiXactOffsets, 1),
+            "pg_multixact/offsets/0001"
+        );
+        assert_eq!(slru_segment_name(pg19, SlruKind::Clog, 2), "pg_xact/0002");
     }
 }

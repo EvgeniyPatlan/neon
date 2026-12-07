@@ -147,6 +147,7 @@ pub fn generate_pg_control(
     lsn: Lsn,
 ) -> anyhow::Result<(Bytes, u64, bool)> {
     let mut pg_control = ControlFileData::decode(pg_control_bytes)?;
+    super::bindings::check_slru_pages_per_segment(&pg_control)?;
     let mut checkpoint = CheckPoint::decode(checkpoint_bytes)?;
 
     // Generate new pg_control needed for bootstrap

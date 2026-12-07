@@ -129,3 +129,17 @@ pub const HEAP_LOCK_BLKREF_VM: u8 = 1;
 pub fn clear_data_checksum_version_init(pg_control: &mut ControlFileData) {
     pg_control.data_checksum_version_init = 0;
 }
+
+/// 19 records SLRU_PAGES_PER_SEGMENT in pg_control (and refuses to start with another
+/// value). The pageserver's SLRU keys, segment numbers and basebackup segment files assume
+/// pg_constants::SLRU_PAGES_PER_SEGMENT (32), so a control file with another value is refused.
+pub fn check_slru_pages_per_segment(pg_control: &ControlFileData) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        pg_control.slru_pages_per_segment == crate::pg_constants::SLRU_PAGES_PER_SEGMENT,
+        "pg_control has slru_pages_per_segment {}, but only {} (SLRU_PAGES_PER_SEGMENT) is \
+         supported",
+        pg_control.slru_pages_per_segment,
+        crate::pg_constants::SLRU_PAGES_PER_SEGMENT
+    );
+    Ok(())
+}

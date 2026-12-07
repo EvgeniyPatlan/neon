@@ -266,6 +266,7 @@ impl ControlFile {
         let catversion = u32::from_ne_bytes(catversion_bytes.try_into()?);
         let pg_version = pg_version_of_catversion(catversion)?;
 
+        postgres_ffi::check_control_file(&control_file_buf, pg_version)?;
         let (checkpoint_lsn, checkpoint_buf) = dispatch_pgversion!(pg_version, {
             let data = pgv::ControlFileData::decode(&control_file_buf)?;
             (Lsn(data.checkPoint), data.checkPointCopy.encode()?)
@@ -341,6 +342,14 @@ mod tests {
                 };
                 (cf.encode(), cf.checkPointCopy.encode().unwrap())
             });
+            // 19's control file records SLRU_PAGES_PER_SEGMENT, as initdb writes it
+            let buf = if pg_version == PgMajorVersion::PG19 {
+                let mut cf = postgres_ffi::v19::ControlFileData::decode(&buf).unwrap();
+                cf.slru_pages_per_segment = postgres_ffi::pg_constants::SLRU_PAGES_PER_SEGMENT;
+                cf.encode()
+            } else {
+                buf
+            };
             let control_file =
                 ControlFile::new(buf.clone()).unwrap_or_else(|e| panic!("{pg_version}: {e:#}"));
             assert_eq!(control_file.pg_version(), pg_version);
@@ -352,5 +361,21 @@ mod tests {
             );
             assert_eq!(control_file.control_file_buf(), &buf);
         }
+    }
+
+    /// A 19 pg_control with another SLRU_PAGES_PER_SEGMENT than the pageserver's 32 is
+    /// refused when importing, naming the setting.
+    #[test]
+    fn control_file_v19_other_slru_pages_per_segment_refused() {
+        let cf = postgres_ffi::v19::ControlFileData {
+            catalog_version_no: 202610061,
+            slru_pages_per_segment: 64,
+            ..Default::default()
+        };
+        let err = ControlFile::new(cf.encode())
+            .err()
+            .expect("must be refused");
+        let err = format!("{err:#}");
+        assert!(err.contains("slru_pages_per_segment 64"), "{err}");
     }
 }

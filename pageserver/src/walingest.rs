@@ -52,6 +52,7 @@ use crate::metrics::WAL_INGEST;
 use crate::pgdatadir_mapping::{DatadirModification, Version, sets_next_multixact_offset};
 use crate::span::debug_assert_current_span_has_tenant_and_timeline_id;
 use crate::tenant::{PageReconstructError, Timeline};
+use postgres_ffi::multixact::mx_offset_to_page;
 
 enum_pgversion! {CheckPoint, pgv::CheckPoint}
 
@@ -64,28 +65,13 @@ impl CheckPoint {
         enum_pgversion_dispatch!(self, CheckPoint, cp, { cp.update_next_xid(xid) })
     }
 
-    // Task 5b: MultiXactOffset is 64 bits wide since 19, and the callers
-    // still pass 32-bit offsets decoded with the 14-18 record layout. This
-    // only widens the value so that 19 compiles.
-    #[allow(clippy::unnecessary_cast)]
-    pub fn update_next_multixid(&mut self, multi_xid: u32, multi_offset: u32) -> bool {
+    /// The offset is 64 bits wide here for every version: a MultiXactOffset is 32 bits
+    /// wide up to Postgres 18, and a caller of those passes a value that fits.
+    pub fn update_next_multixid(&mut self, multi_xid: u32, multi_offset: u64) -> bool {
         enum_pgversion_dispatch!(self, CheckPoint, cp, {
             cp.update_next_multixid(multi_xid, multi_offset as pgv::bindings::MultiXactOffset)
         })
     }
-}
-
-/// Task 5b: refuses a multixact record on a Postgres 19 or later timeline,
-/// whose 64-bit MultiXactOffset is not handled yet.
-fn fail_closed_multixact_v19(pg_version: PgMajorVersion, what: &str) -> Result<(), WalIngestError> {
-    if pg_version >= PgMajorVersion::PG19 {
-        return Err(WalIngestErrorKind::LogicalError(anyhow::anyhow!(
-            "{what} record of Postgres {pg_version}: 64-bit multixact offsets are not \
-             supported until Task 5b"
-        ))
-        .into());
-    }
-    Ok(())
 }
 
 /// Temporary limitation of WAL lag warnings after attach
@@ -330,6 +316,14 @@ impl WalIngest {
                 }
                 MultiXactRecord::Truncate(truncate) => {
                     self.ingest_multixact_truncate(modification, &truncate, ctx)
+                        .await?;
+                }
+                MultiXactRecord::Create64(create) => {
+                    self.ingest_multixact_create64(modification, &create, ctx)
+                        .await?;
+                }
+                MultiXactRecord::Truncate64(truncate) => {
+                    self.ingest_multixact_truncate64(modification, &truncate, ctx)
                         .await?;
                 }
             },
@@ -1036,11 +1030,78 @@ impl WalIngest {
         xlrec: &XlMultiXactCreate,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
-        // Task 5b: the decoder refuses 19's multixact records; refuse here
-        // too rather than apply the 14-18 layout to a 19 timeline.
-        fail_closed_multixact_v19(modification.tline.pg_version, "XLOG_MULTIXACT_CREATE_ID")?;
-        let offsets_per_page = pg_constants::MULTIXACT_OFFSETS_PER_PAGE as u32;
-        let pageno = xlrec.mid / offsets_per_page;
+        if modification.tline.pg_version >= PgMajorVersion::PG19 {
+            return Err(WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+                "32-bit XLOG_MULTIXACT_CREATE_ID record on a Postgres {} timeline",
+                modification.tline.pg_version
+            ))
+            .into());
+        }
+        self.ingest_multixact_create_common(
+            modification,
+            xlrec.mid,
+            xlrec.moff as u64,
+            xlrec.nmembers,
+            &xlrec.members,
+            ctx,
+        )
+        .await
+    }
+
+    /// Postgres 19 and later: the same record, with a 64-bit offset.
+    async fn ingest_multixact_create64(
+        &mut self,
+        modification: &mut DatadirModification<'_>,
+        xlrec: &XlMultiXactCreate64,
+        ctx: &RequestContext,
+    ) -> Result<(), WalIngestError> {
+        if modification.tline.pg_version < PgMajorVersion::PG19 {
+            return Err(WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+                "64-bit XLOG_MULTIXACT_CREATE_ID record on a Postgres {} timeline",
+                modification.tline.pg_version
+            ))
+            .into());
+        }
+        self.ingest_multixact_create_common(
+            modification,
+            xlrec.mid,
+            xlrec.moff,
+            xlrec.nmembers,
+            &xlrec.members,
+            ctx,
+        )
+        .await
+    }
+
+    /// The two kinds of multixact CREATE_ID record differ only in the width of the offset
+    /// (32 bits wide up to Postgres 18, wrapping around; 64 bits wide since 19, never
+    /// wrapping), so offsets are held as u64 here and wrapped to 32 bits for 18 and older.
+    /// The page and entry arithmetic follows the version: an offsets page holds 2048
+    /// offsets of 4 bytes, or 1024 offsets of 8 bytes since 19.
+    async fn ingest_multixact_create_common(
+        &mut self,
+        modification: &mut DatadirModification<'_>,
+        mid: u32,
+        moff: u64,
+        nmembers: u32,
+        xlrec_members: &[MultiXactMember],
+        ctx: &RequestContext,
+    ) -> Result<(), WalIngestError> {
+        let pg_version = modification.tline.pg_version;
+        let wide = pg_version >= PgMajorVersion::PG19;
+        let wrap = |offset: u64| if wide { offset } else { offset as u32 as u64 };
+        let offset_create_rec = |mid: u32, moff: u64| {
+            if wide {
+                NeonWalRecord::MultixactOffsetCreate64 { mid, moff }
+            } else {
+                NeonWalRecord::MultixactOffsetCreate {
+                    mid,
+                    moff: moff as u32,
+                }
+            }
+        };
+        let offsets_page = |mid: u32| mx_offset_to_page(pg_version, mid as u64);
+        let pageno = offsets_page(mid);
         let segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
         let rpageno = pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
 
@@ -1056,13 +1117,13 @@ impl WalIngest {
         // When both offsets are on the same page, write this multixid's own offset
         // at an LSN just before this record's end LSN: two writes to the same page
         // at the same LSN would replace each other.
-        let next = if sets_next_multixact_offset(modification.tline.pg_version) {
-            let mut next_mid = xlrec.mid.wrapping_add(1);
+        let next = if sets_next_multixact_offset(pg_version) {
+            let mut next_mid = mid.wrapping_add(1);
             if next_mid < pg_constants::FIRST_MULTIXACT_ID {
                 next_mid = pg_constants::FIRST_MULTIXACT_ID;
             }
             // Like in GetNewMultiXactId(), skip over offset 0
-            let mut next_moff = xlrec.moff.wrapping_add(xlrec.nmembers);
+            let mut next_moff = wrap(moff.wrapping_add(nmembers as u64));
             if next_moff == 0 {
                 next_moff = 1;
             }
@@ -1070,13 +1131,10 @@ impl WalIngest {
         } else {
             None
         };
-        let own_rec = NeonWalRecord::MultixactOffsetCreate {
-            mid: xlrec.mid,
-            moff: xlrec.moff,
-        };
+        let own_rec = offset_create_rec(mid, moff);
         let before_end_lsn = Lsn(modification.get_lsn().0 - 1);
         match next {
-            Some((next_mid, _)) if next_mid / offsets_per_page == pageno => {
+            Some((next_mid, _)) if offsets_page(next_mid) == pageno => {
                 modification.put_slru_wal_record_at(
                     before_end_lsn,
                     SlruKind::MultiXactOffsets,
@@ -1095,7 +1153,7 @@ impl WalIngest {
             }
         }
         if let Some((next_mid, next_moff)) = next {
-            let next_pageno = next_mid / offsets_per_page;
+            let next_pageno = offsets_page(next_mid);
             let next_segno = next_pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
             let next_rpageno = next_pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
 
@@ -1136,22 +1194,26 @@ impl WalIngest {
                 SlruKind::MultiXactOffsets,
                 next_segno,
                 next_rpageno,
-                NeonWalRecord::MultixactOffsetCreate {
-                    mid: next_mid,
-                    moff: next_moff,
-                },
+                offset_create_rec(next_mid, next_moff),
             )?;
         }
 
         // Create WAL records for the update of each affected multixact-members page
-        let mut members = xlrec.members.iter();
-        let mut offset = xlrec.moff;
+        let mut members = xlrec_members.iter();
+        let mut offset = moff;
         loop {
-            let pageno = offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u32;
+            // The pageserver numbers SLRU pages with 32 bits. Since 19 the members page
+            // follows a 64-bit offset, which only exceeds that past ~7e12 members.
+            let pageno = offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64;
+            let pageno = u32::try_from(pageno).map_err(|_| {
+                WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+                    "multixact members offset {offset} is on page {pageno}, above u32"
+                ))
+            })?;
 
             // How many members fit on this page?
-            let page_remain = pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u32
-                - offset % pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u32;
+            let page_remain = pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64
+                - offset % pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64;
 
             let mut this_page_members: Vec<MultiXactMember> = Vec::new();
             for _ in 0..page_remain {
@@ -1171,17 +1233,25 @@ impl WalIngest {
                 SlruKind::MultiXactMembers,
                 pageno / pg_constants::SLRU_PAGES_PER_SEGMENT,
                 pageno % pg_constants::SLRU_PAGES_PER_SEGMENT,
-                NeonWalRecord::MultixactMembersCreate {
-                    moff: offset,
-                    members: this_page_members,
+                if wide {
+                    NeonWalRecord::MultixactMembersCreate64 {
+                        moff: offset,
+                        members: this_page_members,
+                    }
+                } else {
+                    NeonWalRecord::MultixactMembersCreate {
+                        moff: offset as u32,
+                        members: this_page_members,
+                    }
                 },
             )?;
 
-            // Note: The multixact members can wrap around, even within one WAL record.
-            offset = offset.wrapping_add(n_this_page as u32);
+            // Note: Up to Postgres 18 the multixact members can wrap around, even within one
+            // WAL record.
+            offset = wrap(offset.wrapping_add(n_this_page as u64));
         }
         let next_offset = offset;
-        assert!(xlrec.moff.wrapping_add(xlrec.nmembers) == next_offset);
+        assert!(wrap(moff.wrapping_add(nmembers as u64)) == next_offset);
 
         // Update next-multi-xid and next-offset
         //
@@ -1194,7 +1264,7 @@ impl WalIngest {
         // I don't know why it's done that way, it seems less error-prone to skip over 0
         // when the value is stored rather than when it's read. But let's do it the same
         // way here.
-        let next_multi_xid = xlrec.mid.wrapping_add(1);
+        let next_multi_xid = mid.wrapping_add(1);
 
         if self
             .checkpoint
@@ -1205,7 +1275,7 @@ impl WalIngest {
 
         // Also update the next-xid with the highest member. According to the comments in
         // multixact_redo(), this shouldn't be necessary, but let's do the same here.
-        let max_mbr_xid = xlrec.members.iter().fold(None, |acc, mbr| {
+        let max_mbr_xid = xlrec_members.iter().fold(None, |acc, mbr| {
             if let Some(max_xid) = acc {
                 if mbr.xid.wrapping_sub(max_xid) as i32 > 0 {
                     Some(mbr.xid)
@@ -1231,21 +1301,22 @@ impl WalIngest {
         xlrec: &XlMultiXactTruncate,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
-        // Task 5b: see ingest_multixact_create.
-        fail_closed_multixact_v19(modification.tline.pg_version, "XLOG_MULTIXACT_TRUNCATE_ID")?;
-        let (maxsegment, startsegment, endsegment) =
-            enum_pgversion_dispatch!(&mut self.checkpoint, CheckPoint, cp, {
-                cp.oldestMulti = xlrec.end_trunc_off;
-                cp.oldestMultiDB = xlrec.oldest_multi_db;
-                let maxsegment: i32 = pgv::nonrelfile_utils::mx_offset_to_member_segment(
-                    pg_constants::MAX_MULTIXACT_OFFSET,
-                );
-                let startsegment: i32 =
-                    pgv::nonrelfile_utils::mx_offset_to_member_segment(xlrec.start_trunc_memb);
-                let endsegment: i32 =
-                    pgv::nonrelfile_utils::mx_offset_to_member_segment(xlrec.end_trunc_memb);
-                (maxsegment, startsegment, endsegment)
-            });
+        if modification.tline.pg_version >= PgMajorVersion::PG19 {
+            return Err(WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+                "32-bit XLOG_MULTIXACT_TRUNCATE_ID record on a Postgres {} timeline",
+                modification.tline.pg_version
+            ))
+            .into());
+        }
+        // The 32-bit offsets of 14 to 18, whose members layout is the same in each.
+        use postgres_ffi::v14::nonrelfile_utils::mx_offset_to_member_segment;
+        enum_pgversion_dispatch!(&mut self.checkpoint, CheckPoint, cp, {
+            cp.oldestMulti = xlrec.end_trunc_off;
+            cp.oldestMultiDB = xlrec.oldest_multi_db;
+        });
+        let maxsegment: i32 = mx_offset_to_member_segment(pg_constants::MAX_MULTIXACT_OFFSET);
+        let startsegment: i32 = mx_offset_to_member_segment(xlrec.start_trunc_memb);
+        let endsegment: i32 = mx_offset_to_member_segment(xlrec.end_trunc_memb);
 
         self.checkpoint_modified = true;
 
@@ -1271,6 +1342,58 @@ impl WalIngest {
 
         // Truncate offsets
         // FIXME: this did not handle wraparound correctly
+
+        Ok(())
+    }
+
+    /// Postgres 19 and later. The record names the oldest multixact and the oldest members
+    /// offset that are kept, not the range that is cut as before; and a MultiXactOffset never
+    /// wraps around. As in PerformMembersTruncation(), the members segments wholly before the
+    /// page of oldestOffset - 1 go (SimpleLruTruncate() of that page), and nothing goes while
+    /// oldestOffset <= 1. The offsets SLRU is left alone, as for the older versions.
+    async fn ingest_multixact_truncate64(
+        &mut self,
+        modification: &mut DatadirModification<'_>,
+        xlrec: &XlMultiXactTruncate64,
+        ctx: &RequestContext,
+    ) -> Result<(), WalIngestError> {
+        let CheckPoint::V19(cp) = &mut self.checkpoint else {
+            return Err(WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+                "64-bit XLOG_MULTIXACT_TRUNCATE_ID record on a Postgres {} timeline",
+                modification.tline.pg_version
+            ))
+            .into());
+        };
+        cp.oldestMulti = xlrec.oldest_multi;
+        cp.oldestMultiDB = xlrec.oldest_multi_db;
+        self.checkpoint_modified = true;
+
+        if xlrec.oldest_offset <= 1 {
+            return Ok(());
+        }
+        let cutoff_page =
+            (xlrec.oldest_offset - 1) / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64;
+        let cutoff_segment = cutoff_page / pg_constants::SLRU_PAGES_PER_SEGMENT as u64;
+
+        if modification.tline.get_shard_identity().is_shard_zero() {
+            let mut segments: Vec<u32> = modification
+                .tline
+                .list_slru_segments(
+                    SlruKind::MultiXactMembers,
+                    Version::Modified(modification),
+                    ctx,
+                )
+                .await?
+                .into_iter()
+                .filter(|segno| (*segno as u64) < cutoff_segment)
+                .collect();
+            segments.sort_unstable();
+            for segno in segments {
+                modification
+                    .drop_slru_segment(SlruKind::MultiXactMembers, segno, ctx)
+                    .await?;
+            }
+        }
 
         Ok(())
     }
@@ -1857,48 +1980,72 @@ mod tests {
         Ok(walingest)
     }
 
+    /// Ingest a CREATE_ID record of multixid `mid`, with `nmembers` members starting at
+    /// offset `moff`, in the record layout of the timeline's version (64-bit offset since 19).
     async fn ingest_test_multixact(
         walingest: &mut WalIngest,
         tline: &Timeline,
         lsn: Lsn,
-        (mid, moff, nmembers): (MultiXactId, MultiXactOffset, u32),
+        (mid, moff, nmembers): (MultiXactId, u64, u32),
         ctx: &RequestContext,
     ) -> Result<()> {
-        let xlrec = XlMultiXactCreate {
-            mid,
-            moff,
-            nmembers,
-            members: (0..nmembers)
-                .map(|i| MultiXactMember {
-                    xid: 1000 + i,
-                    status: 0,
-                })
-                .collect(),
-        };
+        let members: Vec<MultiXactMember> = (0..nmembers)
+            .map(|i| MultiXactMember {
+                xid: 1000 + i,
+                status: 0,
+            })
+            .collect();
         let mut m = tline.begin_modification(lsn);
-        walingest
-            .ingest_multixact_create(&mut m, &xlrec, ctx)
-            .await?;
+        if tline.pg_version >= PgMajorVersion::PG19 {
+            let xlrec = XlMultiXactCreate64 {
+                mid,
+                moff,
+                nmembers,
+                members,
+            };
+            walingest
+                .ingest_multixact_create64(&mut m, &xlrec, ctx)
+                .await?;
+        } else {
+            let xlrec = XlMultiXactCreate {
+                mid,
+                moff: MultiXactOffset::try_from(moff)?,
+                nmembers,
+                members,
+            };
+            walingest
+                .ingest_multixact_create(&mut m, &xlrec, ctx)
+                .await?;
+        }
         m.commit(ctx).await?;
         Ok(())
     }
 
+    /// The pg_multixact/offsets entry of `mid`: 4 bytes up to 18, 8 bytes since 19.
     async fn get_multixact_offset(
         tline: &Timeline,
         mid: MultiXactId,
         lsn: Lsn,
         ctx: &RequestContext,
-    ) -> Result<MultiXactOffset> {
-        let per_page = pg_constants::MULTIXACT_OFFSETS_PER_PAGE as u32;
-        let pageno = mid / per_page;
+    ) -> Result<u64> {
+        use postgres_ffi::multixact::{
+            mx_offset_entry_size, mx_offset_to_entry, mx_offset_to_page,
+        };
+        let pg = tline.pg_version;
+        let pageno = mx_offset_to_page(pg, mid as u64);
         let key = pageserver_api::key::slru_block_to_key(
             SlruKind::MultiXactOffsets,
             pageno / pg_constants::SLRU_PAGES_PER_SEGMENT,
             pageno % pg_constants::SLRU_PAGES_PER_SEGMENT,
         );
         let page = tline.get(key, lsn, ctx).await?;
-        let off = (mid % per_page) as usize * 4;
-        Ok(u32::from_le_bytes(page[off..off + 4].try_into()?))
+        let size = mx_offset_entry_size(pg);
+        let off = mx_offset_to_entry(pg, mid as u64) as usize * size;
+        Ok(if size == 8 {
+            u64::from_le_bytes(page[off..off + 8].try_into()?)
+        } else {
+            u32::from_le_bytes(page[off..off + 4].try_into()?) as u64
+        })
     }
 
     /// Since PostgreSQL 17.7, ingesting a multixid's CREATE_ID also sets the starting
@@ -1962,7 +2109,7 @@ mod tests {
         if sets_next {
             // The next multixid is the first one on the next page, which doesn't
             // exist yet. (WAL from 17.7 and later would have zeroed it first.)
-            let per_page = pg_constants::MULTIXACT_OFFSETS_PER_PAGE as u32;
+            let per_page = pg_constants::multixact_offsets_per_page(pg_version);
             let last = per_page - 1;
             ingest_test_multixact(&mut walingest, &tline, Lsn(0x60), (last, 100, 3), &ctx).await?;
             assert_eq!(
@@ -1974,19 +2121,32 @@ mod tests {
                 103
             );
 
-            // Offset 0 is skipped over at members wraparound
+            // Up to 18, offset 0 is skipped over at members wraparound. Since 19
+            // the offset is 64 bits wide and goes on past u32::MAX.
             ingest_test_multixact(
                 &mut walingest,
                 &tline,
                 Lsn(0x70),
-                (10, u32::MAX - 1, 2),
+                (10, u32::MAX as u64 - 1, 2),
                 &ctx,
             )
             .await?;
-            assert_eq!(get_multixact_offset(&tline, 11, Lsn(0x70), &ctx).await?, 1);
+            assert_eq!(
+                get_multixact_offset(&tline, 11, Lsn(0x70), &ctx).await?,
+                if pg_version >= PgMajorVersion::PG19 {
+                    u32::MAX as u64 + 1
+                } else {
+                    1
+                }
+            );
         }
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_multixact_next_offset_pg19() -> Result<()> {
+        check_multixact_next_offset("test_multixact_next_offset_pg19", PgMajorVersion::PG19).await
     }
 
     #[tokio::test]
@@ -3008,11 +3168,60 @@ mod tests {
         Ok(())
     }
 
-    /// Task 5b: multixact records are refused on a 19 timeline until their
-    /// 64-bit offsets are handled, rather than applied with the 14-18 layout.
+    /// Read one member (xid, status) of the multixact members SLRU at `offset`.
+    async fn get_multixact_member(
+        tline: &Timeline,
+        offset: u64,
+        lsn: Lsn,
+        ctx: &RequestContext,
+    ) -> Result<(u32, u32)> {
+        use postgres_ffi::v19::nonrelfile_utils::{
+            mx_offset_to_flags_bitshift, mx_offset_to_flags_offset, mx_offset_to_member_offset,
+        };
+        let pageno = u32::try_from(offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64)?;
+        let key = pageserver_api::key::slru_block_to_key(
+            SlruKind::MultiXactMembers,
+            pageno / pg_constants::SLRU_PAGES_PER_SEGMENT,
+            pageno % pg_constants::SLRU_PAGES_PER_SEGMENT,
+        );
+        let page = tline.get(key, lsn, ctx).await?;
+        let memberoff = mx_offset_to_member_offset(offset);
+        let flagsoff = mx_offset_to_flags_offset(offset);
+        let flags = u32::from_le_bytes(page[flagsoff..flagsoff + 4].try_into()?);
+        let status = (flags >> mx_offset_to_flags_bitshift(offset)) & 0xff;
+        let xid = u32::from_le_bytes(page[memberoff..memberoff + 4].try_into()?);
+        Ok((xid, status))
+    }
+
+    async fn zero_multixact_page(
+        walingest: &mut WalIngest,
+        tline: &Timeline,
+        lsn: Lsn,
+        (slru_kind, segno, rpageno): (SlruKind, u32, u32),
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        let mut m = tline.begin_modification(lsn);
+        walingest
+            .ingest_multixact_zero_page(
+                MultiXactZeroPage {
+                    slru_kind,
+                    segno,
+                    rpageno,
+                },
+                &mut m,
+                ctx,
+            )
+            .await?;
+        m.commit(ctx).await?;
+        Ok(())
+    }
+
+    /// 19's CREATE_ID with a 64-bit offset above u32::MAX: the offsets entries are 8
+    /// bytes, 1024 to a page, the members go to the page of the 64-bit offset, and the
+    /// checkpoint keeps the 64-bit next offset.
     #[tokio::test]
-    async fn v19_multixact_ingest_fails_closed() -> Result<()> {
-        let (tenant, ctx) = TenantHarness::create("v19_multixact_ingest_fails_closed")
+    async fn v19_multixact_create_64bit_offset() -> Result<()> {
+        let (tenant, ctx) = TenantHarness::create("v19_multixact_create_64bit_offset")
             .await?
             .load()
             .await;
@@ -3021,27 +3230,128 @@ mod tests {
             .await?;
         let mut walingest = init_walingest_test(&tline, &ctx).await?;
 
-        let err = ingest_test_multixact(&mut walingest, &tline, Lsn(0x20), (5, 16, 2), &ctx)
-            .await
-            .unwrap_err();
-        let err = format!("{err:#}");
-        assert!(err.contains("XLOG_MULTIXACT_CREATE_ID"), "{err}");
-        assert!(err.contains("Task 5b"), "{err}");
+        // Multixid 33797 is entry 5 of offsets page 33 (segment 1, block 1) on 19;
+        // with 2048 entries a page it would be entry 1029 of page 16.
+        let mid: u32 = 33 * 1024 + 5;
+        let moff: u64 = 0x1_0000_0400;
+        // Offset 0x1_0000_0400 is on members page 2625286 (segment 82040, block 6)
+        zero_multixact_page(
+            &mut walingest,
+            &tline,
+            Lsn(0x20),
+            (SlruKind::MultiXactOffsets, 1, 1),
+            &ctx,
+        )
+        .await?;
+        zero_multixact_page(
+            &mut walingest,
+            &tline,
+            Lsn(0x28),
+            (SlruKind::MultiXactMembers, 82040, 6),
+            &ctx,
+        )
+        .await?;
+        ingest_test_multixact(&mut walingest, &tline, Lsn(0x30), (mid, moff, 3), &ctx).await?;
 
-        let xlrec = XlMultiXactTruncate {
-            oldest_multi_db: 5,
-            start_trunc_off: 1,
-            end_trunc_off: 100,
-            start_trunc_memb: 0,
-            end_trunc_memb: 16,
+        assert_eq!(
+            get_multixact_offset(&tline, mid, Lsn(0x30), &ctx).await?,
+            moff
+        );
+        // The next multixid's offset is set too (sets_next_multixact_offset)
+        assert_eq!(
+            get_multixact_offset(&tline, mid + 1, Lsn(0x30), &ctx).await?,
+            moff + 3
+        );
+        // The raw page: entry 5 holds the 8-byte offset, entry 6 the next one
+        let key = pageserver_api::key::slru_block_to_key(SlruKind::MultiXactOffsets, 1, 1);
+        let page = tline.get(key, Lsn(0x30), &ctx).await?;
+        assert_eq!(page[40..48], moff.to_le_bytes());
+        assert_eq!(page[48..56], (moff + 3).to_le_bytes());
+        assert!(page[..40].iter().chain(&page[56..]).all(|b| *b == 0));
+
+        for i in 0..3u32 {
+            assert_eq!(
+                get_multixact_member(&tline, moff + i as u64, Lsn(0x30), &ctx).await?,
+                (1000 + i, 0)
+            );
+        }
+
+        let CheckPoint::V19(cp) = &walingest.checkpoint else {
+            panic!("expected a 19 checkpoint");
         };
-        let mut m = tline.begin_modification(Lsn(0x30));
-        let err = walingest
-            .ingest_multixact_truncate(&mut m, &xlrec, &ctx)
-            .await
-            .expect_err("19 truncate must be refused");
-        let err = format!("{:#}", anyhow::Error::from(err));
-        assert!(err.contains("XLOG_MULTIXACT_TRUNCATE_ID"), "{err}");
+        assert_eq!(cp.nextMulti, mid + 1);
+        assert_eq!(cp.nextMultiOffset, moff + 3);
+        Ok(())
+    }
+
+    /// 19's TRUNCATE_ID names the oldest members offset that is kept. As in
+    /// PerformMembersTruncation(), the members segments wholly before the page of
+    /// oldestOffset - 1 go; the offset never wraps around.
+    #[tokio::test]
+    async fn v19_multixact_truncate_64bit_offset() -> Result<()> {
+        let (tenant, ctx) = TenantHarness::create("v19_multixact_truncate_64bit_offset")
+            .await?
+            .load()
+            .await;
+        let tline = tenant
+            .create_test_timeline(TIMELINE_ID, Lsn(8), PgMajorVersion::PG19, &ctx)
+            .await?;
+        let mut walingest = init_walingest_test(&tline, &ctx).await?;
+        let members = SlruKind::MultiXactMembers;
+        let mut lsn = 0x20;
+        for segno in [0, 1, 2, 3] {
+            zero_multixact_page(&mut walingest, &tline, Lsn(lsn), (members, segno, 0), &ctx)
+                .await?;
+            lsn += 8;
+        }
+
+        async fn segments(tline: &Timeline, lsn: u64, ctx: &RequestContext) -> Result<Vec<u32>> {
+            let mut segs: Vec<u32> = tline
+                .list_slru_segments(SlruKind::MultiXactMembers, Version::at(Lsn(lsn)), ctx)
+                .await?
+                .into_iter()
+                .collect();
+            segs.sort();
+            Ok(segs)
+        }
+        async fn truncate(
+            walingest: &mut WalIngest,
+            tline: &Timeline,
+            lsn: u64,
+            oldest_offset: u64,
+            ctx: &RequestContext,
+        ) -> Result<()> {
+            let xlrec = XlMultiXactTruncate64 {
+                oldest_multi_db: 5,
+                oldest_multi: 100,
+                oldest_offset,
+            };
+            let mut m = tline.begin_modification(Lsn(lsn));
+            walingest
+                .ingest_multixact_truncate64(&mut m, &xlrec, ctx)
+                .await?;
+            m.commit(ctx).await?;
+            Ok(())
+        }
+        let per_segment = pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64
+            * pg_constants::SLRU_PAGES_PER_SEGMENT as u64;
+
+        // Offsets 0 and 1 truncate nothing
+        truncate(&mut walingest, &tline, 0x100, 1, &ctx).await?;
+        assert_eq!(segments(&tline, 0x100, &ctx).await?, vec![0, 1, 2, 3]);
+
+        // oldestOffset is the first member of segment 2: segment 1 holds
+        // oldestOffset - 1 and stays, segment 0 goes.
+        truncate(&mut walingest, &tline, 0x108, 2 * per_segment, &ctx).await?;
+        assert_eq!(segments(&tline, 0x108, &ctx).await?, vec![1, 2, 3]);
+        let CheckPoint::V19(cp) = &walingest.checkpoint else {
+            panic!("expected a 19 checkpoint");
+        };
+        assert_eq!((cp.oldestMulti, cp.oldestMultiDB), (100, 5));
+
+        // One more member: segment 1 goes too
+        truncate(&mut walingest, &tline, 0x110, 2 * per_segment + 1, &ctx).await?;
+        assert_eq!(segments(&tline, 0x110, &ctx).await?, vec![2, 3]);
         Ok(())
     }
 
@@ -3146,6 +3456,183 @@ mod tests {
         .await?;
         assert!(!walingest.checkpoint_modified);
         assert_eq!(walingest.checkpoint.encode()?, before);
+        Ok(())
+    }
+
+    /// Read the files of a basebackup tarball, by path.
+    async fn tarball_files(tarball: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+        let mut files = HashMap::new();
+        let mut entries = tokio_tar::Archive::new(tarball).entries()?;
+        while let Some(entry) = futures::StreamExt::next(&mut entries).await {
+            let mut entry = entry?;
+            let path = entry.path()?.to_string_lossy().into_owned();
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).await?;
+            files.insert(path, buf);
+        }
+        Ok(files)
+    }
+
+    /// A 19 timeline whose next multixid and next members offset are past the first
+    /// offsets segment and past u32::MAX: a lazy basebackup includes the offsets and
+    /// members segments the compute writes first, under 19's names, and the page
+    /// service serves those segments on demand. A full basebackup names them the same.
+    #[tokio::test]
+    async fn v19_lazy_basebackup_serves_multixact_segments() -> Result<()> {
+        let tenant_conf = pageserver_api::models::TenantConfig {
+            gc_period: Some(Duration::ZERO),
+            compaction_period: Some(Duration::ZERO),
+            lazy_slru_download: Some(true),
+            ..Default::default()
+        };
+        let harness = TenantHarness::create_custom(
+            "v19_lazy_basebackup_serves_multixact_segments",
+            tenant_conf,
+            utils::id::TenantId::generate(),
+            ShardIdentity::unsharded(),
+            utils::generation::Generation::new(0xdeadbeef),
+        )
+        .await?;
+        let (tenant, ctx) = harness.load().await;
+        let tline = tenant
+            .bootstrap_timeline_test(TIMELINE_ID, PgMajorVersion::PG19, None, &ctx)
+            .await?;
+        assert!(tline.get_lazy_slru_download());
+        let base = tline.get_last_record_lsn();
+        let mut walingest = WalIngest::new(tline.as_ref(), base, &ctx).await?;
+
+        // Multixid 40000 is entry 64 of offsets page 39: segment 1, block 7 on 19.
+        // Offset 0x1_0000_0400 is in members segment 82040 (0x14078), block 6.
+        let mid: u32 = 40000;
+        let moff: u64 = 0x1_0000_0400;
+        zero_multixact_page(
+            &mut walingest,
+            &tline,
+            base + 0x10,
+            (SlruKind::MultiXactOffsets, 1, 7),
+            &ctx,
+        )
+        .await?;
+        zero_multixact_page(
+            &mut walingest,
+            &tline,
+            base + 0x18,
+            (SlruKind::MultiXactMembers, 82040, 6),
+            &ctx,
+        )
+        .await?;
+        ingest_test_multixact(&mut walingest, &tline, base + 0x20, (mid, moff, 2), &ctx).await?;
+        let mut m = tline.begin_modification(base + 0x28);
+        m.put_checkpoint(walingest.checkpoint.encode()?)?;
+        m.commit(&ctx).await?;
+        let lsn = tline.get_last_record_lsn();
+        assert_eq!(lsn, base + 0x28);
+
+        let check_segments = |files: &HashMap<String, Vec<u8>>, what: &str| -> Result<()> {
+            let offsets = files
+                .get("pg_multixact/offsets/0001")
+                .with_context(|| format!("{what}: no offsets segment 0001"))?;
+            let blk = 7 * postgres_ffi::BLCKSZ as usize;
+            assert_eq!(offsets[blk + 512..blk + 520], moff.to_le_bytes(), "{what}");
+            assert_eq!(
+                offsets[blk + 520..blk + 528],
+                (moff + 2).to_le_bytes(),
+                "{what}"
+            );
+            let members = files
+                .get("pg_multixact/members/000000000014078")
+                .with_context(|| format!("{what}: no members segment 000000000014078"))?;
+            let blk = 6 * postgres_ffi::BLCKSZ as usize;
+            // Offset 0x1_0000_0400: flags word at 2120, member xid at 2124
+            assert_eq!(
+                members[blk + 2124..blk + 2128],
+                1000u32.to_le_bytes(),
+                "{what}"
+            );
+            assert_eq!(
+                members[blk + 2128..blk + 2132],
+                1001u32.to_le_bytes(),
+                "{what}"
+            );
+            assert!(
+                !files.contains_key("pg_multixact/members/14078"),
+                "{what}: 4-digit name on 19"
+            );
+            Ok(())
+        };
+
+        // Lazy: only the segments the compute writes first, and they are those.
+        let mut tarball = Vec::new();
+        crate::basebackup::send_basebackup_tarball(
+            &mut tarball,
+            &tline,
+            None,
+            None,
+            false,
+            false,
+            None,
+            &ctx,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("lazy basebackup: {e:?}"))?;
+        let files = tarball_files(&tarball).await?;
+        check_segments(&files, "lazy")?;
+        let mut slru_files: Vec<&String> = files
+            .keys()
+            .filter(|p| {
+                p.rsplit_once('/').is_some_and(|(dir, _)| {
+                    ["pg_multixact/members", "pg_multixact/offsets", "pg_xact"].contains(&dir)
+                })
+            })
+            .collect();
+        slru_files.sort();
+        assert_eq!(
+            slru_files,
+            vec![
+                "pg_multixact/members/000000000014078",
+                "pg_multixact/offsets/0001",
+                "pg_xact/0000"
+            ],
+            "lazy basebackup SLRU files"
+        );
+
+        // On demand, as the page service's GetSlruSegment serves them
+        let offsets = tline
+            .get_slru_segment(SlruKind::MultiXactOffsets, 1, lsn, &ctx)
+            .await?;
+        assert_eq!(offsets[..], files["pg_multixact/offsets/0001"][..]);
+        let members = tline
+            .get_slru_segment(SlruKind::MultiXactMembers, 82040, lsn, &ctx)
+            .await?;
+        assert_eq!(
+            members[..],
+            files["pg_multixact/members/000000000014078"][..]
+        );
+        // The segments initdb created are there too, to be served on demand
+        let initial = tline
+            .get_slru_segment(SlruKind::MultiXactMembers, 0, lsn, &ctx)
+            .await?;
+        assert_eq!(initial.len() % postgres_ffi::BLCKSZ as usize, 0);
+
+        // Full: every segment, under the same names
+        let mut tarball = Vec::new();
+        crate::basebackup::send_basebackup_tarball(
+            &mut tarball,
+            &tline,
+            None,
+            None,
+            true,
+            false,
+            None,
+            &ctx,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("full basebackup: {e:?}"))?;
+        let files = tarball_files(&tarball).await?;
+        check_segments(&files, "full")?;
+        assert!(files.contains_key("pg_multixact/members/000000000000000"));
+        assert!(files.contains_key("pg_multixact/offsets/0000"));
         Ok(())
     }
 

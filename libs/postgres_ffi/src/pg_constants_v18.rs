@@ -139,3 +139,8 @@ pub const HEAP_LOCK_BLKREF_VM: u8 = 1;
 
 /// pg_control has no data_checksum_version_init before 19: nothing to clear.
 pub fn clear_data_checksum_version_init(_pg_control: &mut ControlFileData) {}
+
+/// pg_control has no slru_pages_per_segment before 19: SLRU_PAGES_PER_SEGMENT is 32.
+pub fn check_slru_pages_per_segment(_pg_control: &ControlFileData) -> anyhow::Result<()> {
+    Ok(())
+}
