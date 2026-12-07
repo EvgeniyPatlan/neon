@@ -435,3 +435,57 @@ pub mod waldecoder {
         }
     }
 }
+
+#[cfg(test)]
+mod v19_tests {
+    use std::mem::{offset_of, size_of};
+
+    use super::v19::bindings::{CheckPoint, ControlFileData};
+
+    /// PostgreSQL 19 adds `bool logicalDecodingEnabled` right after `int wal_level` in
+    /// CheckPoint; it decodes from, and encodes to, that byte.
+    #[test]
+    fn v19_checkpoint_decodes_logical_decoding_enabled() {
+        let offset = offset_of!(CheckPoint, logicalDecodingEnabled);
+        assert_eq!(offset, offset_of!(CheckPoint, wal_level) + 4);
+
+        let mut bytes = vec![0u8; size_of::<CheckPoint>()];
+        let checkpoint = CheckPoint::decode(&bytes).unwrap();
+        assert!(!checkpoint.logicalDecodingEnabled);
+
+        bytes[offset] = 1;
+        let mut checkpoint = CheckPoint::decode(&bytes).unwrap();
+        assert!(checkpoint.logicalDecodingEnabled);
+        assert_eq!(checkpoint.encode().unwrap()[..], bytes[..]);
+
+        checkpoint.logicalDecodingEnabled = false;
+        assert_eq!(checkpoint.encode().unwrap()[offset], 0);
+    }
+
+    /// The 19 control file has the new `slru_pages_per_segment` and
+    /// `data_checksum_version_init` fields, and the v19 CheckPoint in checkPointCopy.
+    #[test]
+    fn v19_control_file_has_new_fields() {
+        assert!(
+            offset_of!(ControlFileData, data_checksum_version_init)
+                < offset_of!(ControlFileData, data_checksum_version)
+        );
+        assert!(
+            offset_of!(ControlFileData, slru_pages_per_segment)
+                < offset_of!(ControlFileData, data_checksum_version_init)
+        );
+        assert_eq!(
+            offset_of!(ControlFileData, checkPointCopy) + size_of::<CheckPoint>(),
+            offset_of!(ControlFileData, unloggedLSN)
+        );
+    }
+
+    #[test]
+    fn v19_page_magic() {
+        assert_eq!(super::v19::bindings::XLOG_PAGE_MAGIC, 0xD122);
+        assert_eq!(
+            super::v19::bindings::MY_PGVERSION,
+            super::PgMajorVersion::PG19
+        );
+    }
+}

@@ -278,6 +278,8 @@ fn expected_control_and_catalog_version() -> (u32, u32) {
         PgMajorVersion::PG17 => (1700, 202406281),
         // REL_18_7: PG_CONTROL_VERSION 1800, CATALOG_VERSION_NO 202506291
         PgMajorVersion::PG18 => (1800, 202506291),
+        // REL_19_STABLE_neon (19.0): PG_CONTROL_VERSION 1905, CATALOG_VERSION_NO 202610061
+        PgMajorVersion::PG19 => (1905, 202610061),
     }
 }
 
@@ -349,6 +351,9 @@ pub fn test_decode_control_file_and_checkpoint_record() {
     assert_eq!(control.pg_control_version, control_version);
     assert_eq!(control.catalog_version_no, catalog_version);
     assert_eq!(control.state, DBState_DB_SHUTDOWNED);
+    // initdb runs without data checksums on every version, also on 18 and 19 where they are
+    // on by default: Neon does not maintain page checksums.
+    assert_eq!(control.data_checksum_version, 0);
     // encode() recomputes the CRC: a decoded file round-trips byte for byte
     let control_size = size_of::<ControlFileData>();
     assert_eq!(
@@ -431,4 +436,46 @@ pub fn test_decode_xact_commit_with_origin() {
     assert_eq!(parsed.origin_lsn, Lsn(0x12345678));
     // Only xl_xact_origin.origin_timestamp is left: the parser skips it.
     assert_eq!(buf.len(), 8, "commit record parsed up to origin_timestamp");
+}
+
+/// Page headers in the WAL that Neon generates itself (generate_wal_segment for a basebackup,
+/// and the WalGenerator of the safekeeper tests) never set 0x0004 on 19: there it is
+/// XLP_FIRST_IS_OVERWRITE_CONTRECORD, and XLP_BKP_REMOVABLE is gone. Up to 18 the
+/// WalGenerator sets XLP_BKP_REMOVABLE (0x0004), as Postgres does.
+#[test]
+pub fn test_generated_wal_page_headers() {
+    use postgres_ffi::pg_constants::{XLP_FIRST_IS_CONTRECORD, XLP_LONG_HEADER};
+    use postgres_ffi::{PgMajorVersion, XLOG_BLCKSZ};
+
+    const BIT_0X0004: u16 = 0x0004;
+    fn xlp_info(page: &[u8]) -> u16 {
+        u16::from_le_bytes([page[2], page[3]])
+    }
+
+    // generate_wal_segment: the first page and the page holding a mid-segment LSN
+    let seg_start = WAL_SEGMENT_SIZE as u64;
+    let lsn = Lsn(seg_start + 3 * XLOG_BLCKSZ as u64 + 40);
+    let seg = generate_wal_segment(1, 42, lsn).unwrap();
+    let first = xlp_info(&seg[..]);
+    assert_eq!(first, XLP_LONG_HEADER);
+    let mid = xlp_info(&seg[3 * XLOG_BLCKSZ..]);
+    assert_eq!(mid, XLP_FIRST_IS_CONTRECORD);
+
+    // WalGenerator: records big enough to cross several page boundaries
+    let message = vec![b'x'; 3 * XLOG_BLCKSZ];
+    let start = Lsn(seg_start);
+    let mut wal = Vec::new();
+    let generator = WalGenerator::new(LogicalMessageGenerator::new(c"prefix", &message), start);
+    for (_lsn, bytes) in generator.take(3) {
+        wal.extend_from_slice(&bytes);
+    }
+    let pages: Vec<u16> = wal.chunks(XLOG_BLCKSZ).map(xlp_info).collect();
+    assert!(pages.len() > 4, "the records cross page boundaries");
+    for (i, info) in pages.iter().enumerate() {
+        if MY_PGVERSION >= PgMajorVersion::PG19 {
+            assert_eq!(info & BIT_0X0004, 0, "page {i} has xlp_info {info:#06x}");
+        } else {
+            assert_ne!(info & BIT_0X0004, 0, "page {i} has xlp_info {info:#06x}");
+        }
+    }
 }

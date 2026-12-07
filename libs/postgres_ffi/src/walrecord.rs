@@ -970,10 +970,34 @@ pub mod v19 {
     // None of the records decoded here changed between PostgreSQL 18 and 19. What did change
     // is the multixact records (64-bit offsets): see XlMultiXactCreate64 and
     // XlMultiXactTruncate64 in the parent module.
+    use bytes::{Buf, Bytes};
+
     pub use super::v18::{
         XlEndOfRecovery, XlHeapDelete, XlHeapInsert, XlHeapLock, XlHeapLockUpdated,
         XlHeapMultiInsert, XlHeapUpdate, XlParameterChange, rm_neon,
     };
+    /// The 19 multixact records under the names the other versions' records have, so that
+    /// `walrecord::v19::XlMultiXactCreate` is the 64-bit layout. The parent module's
+    /// `XlMultiXactCreate`/`XlMultiXactTruncate` stay the 32-bit layout of 14 to 18.
+    pub use super::{
+        XlMultiXactCreate64 as XlMultiXactCreate, XlMultiXactTruncate64 as XlMultiXactTruncate,
+    };
+
+    /// xl_checkpoint_redo (xlog_internal.h): the data of XLOG_CHECKPOINT_REDO since 19.
+    /// Up to 18 that record has no data.
+    #[repr(C)]
+    #[derive(Debug)]
+    pub struct XlCheckpointRedo {
+        pub wal_level: i32,
+    }
+
+    impl XlCheckpointRedo {
+        pub fn decode(buf: &mut Bytes) -> XlCheckpointRedo {
+            XlCheckpointRedo {
+                wal_level: buf.get_i32_le(),
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -1426,5 +1450,67 @@ mod tests {
             decode(commit_prepared_record(16, false), PgMajorVersion::PG17).xid
         });
         assert_ne!(misread.ok(), Some(777));
+    }
+
+    /// xl_multixact_create of PostgreSQL 19: mid, 4 bytes of padding, the 64-bit moff,
+    /// nmembers, then the members at offset 20 (SizeOfMultiXactCreate).
+    #[test]
+    fn v19_multixact_create_decodes_offset_above_u32_max() {
+        let moff: u64 = 0x1_0000_0400;
+        let mut buf = BytesMut::new();
+        buf.put_u32_le(77); // mid
+        buf.put_u32_le(0xdead_beef); // padding before the 8-aligned moff
+        buf.put_u64_le(moff);
+        buf.put_i32_le(2); // nmembers
+        buf.put_u32_le(1001); // members[0].xid
+        buf.put_u32_le(0x01); // members[0].status
+        buf.put_u32_le(1002); // members[1].xid
+        buf.put_u32_le(0x05); // members[1].status
+        let mut buf = buf.freeze();
+        let rec = v19::XlMultiXactCreate::decode(&mut buf);
+        assert_eq!(rec.mid, 77);
+        assert_eq!(rec.moff, moff);
+        assert!(rec.moff > u32::MAX as u64);
+        assert_eq!(rec.nmembers, 2);
+        assert_eq!(rec.members.len(), 2);
+        assert_eq!((rec.members[0].xid, rec.members[0].status), (1001, 0x01));
+        assert_eq!((rec.members[1].xid, rec.members[1].status), (1002, 0x05));
+        assert!(buf.is_empty());
+    }
+
+    /// xl_multixact_truncate of PostgreSQL 19: oldestMultiDB, oldestMulti and the 64-bit
+    /// oldestOffset, 16 bytes in all.
+    #[test]
+    fn v19_multixact_truncate_decodes_oldest_multi_and_offset() {
+        let mut buf = BytesMut::new();
+        buf.put_u32_le(5); // oldestMultiDB
+        buf.put_u32_le(4242); // oldestMulti
+        buf.put_u64_le(0x2_0000_0001); // oldestOffset
+        let mut buf = buf.freeze();
+        let rec = v19::XlMultiXactTruncate::decode(&mut buf);
+        assert_eq!(rec.oldest_multi_db, 5);
+        assert_eq!(rec.oldest_multi, 4242);
+        assert_eq!(rec.oldest_offset, 0x2_0000_0001);
+        assert!(buf.is_empty());
+    }
+
+    /// Up to 18, the multixact records keep their 32-bit layout.
+    #[test]
+    fn v18_multixact_create_keeps_32bit_offset() {
+        let mut buf = BytesMut::new();
+        buf.put_u32_le(77);
+        buf.put_u32_le(0xfffe_00ff); // moff, no padding before it
+        buf.put_i32_le(0);
+        let rec = XlMultiXactCreate::decode(&mut buf.freeze());
+        assert_eq!((rec.mid, rec.moff, rec.nmembers), (77, 0xfffe_00ff, 0));
+    }
+
+    /// XLOG_CHECKPOINT_REDO carries data since PostgreSQL 19: xl_checkpoint_redo, one int.
+    #[test]
+    fn v19_checkpoint_redo_decodes_wal_level() {
+        let mut buf = Bytes::from_static(&[2, 0, 0, 0]); // WAL_LEVEL_LOGICAL
+        let rec = v19::XlCheckpointRedo::decode(&mut buf);
+        assert_eq!(rec.wal_level, 2);
+        assert!(buf.is_empty());
     }
 }

@@ -48,6 +48,17 @@ pub static REQUIRED_POSTGRES_CONFIG: [&str; 4] = [
     "autovacuum=off",
 ];
 
+/// initdb's options besides --pgdata. 18 turned data checksums on by default; Neon does not
+/// maintain page checksums, so they are turned off there, as compute_ctl does. Older initdbs
+/// have them off by default and do not know --no-data-checksums.
+pub fn initdb_args(pg_version: PgMajorVersion) -> Vec<&'static str> {
+    let mut args = vec!["--username", "postgres", "--no-instructions", "--no-sync"];
+    if pg_version >= PgMajorVersion::PG18 {
+        args.push("--no-data-checksums");
+    }
+    args
+}
+
 impl Conf {
     pub fn pg_distrib_dir(&self) -> anyhow::Result<PathBuf> {
         let path = self.pg_distrib_dir.clone();
@@ -100,7 +111,7 @@ impl Conf {
             .new_pg_command("initdb")?
             .arg("--pgdata")
             .arg(&self.datadir)
-            .args(["--username", "postgres", "--no-instructions", "--no-sync"])
+            .args(initdb_args(self.pg_version))
             .output()?;
         debug!("initdb output: {:?}", output);
         ensure!(
@@ -461,5 +472,145 @@ impl Crafter for LastWalRecordCrossingSegment {
     const NAME: &'static str = "last_wal_record_crossing_segment";
     fn craft(client: &mut impl postgres::GenericClient) -> anyhow::Result<Vec<PgLsn>> {
         craft_seg_size_logical_message(client, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The per-version test modules (`for_all_postgres_versions!`) include v19.
+    #[test]
+    fn per_version_modules_include_v19() {
+        assert_eq!(crate::v19::MY_PGVERSION, PgMajorVersion::PG19);
+        assert_eq!(crate::v19::PG_MAJORVERSION, "v19");
+    }
+
+    /// 18 turned data checksums on by default; Neon runs without them, so initdb is told
+    /// so on 18 and 19. Older initdbs do not know the option.
+    #[test]
+    fn initdb_disables_data_checksums_from_18() {
+        for (pg_version, expected) in [
+            (PgMajorVersion::PG14, false),
+            (PgMajorVersion::PG15, false),
+            (PgMajorVersion::PG16, false),
+            (PgMajorVersion::PG17, false),
+            (PgMajorVersion::PG18, true),
+            (PgMajorVersion::PG19, true),
+        ] {
+            let args = initdb_args(pg_version);
+            assert_eq!(
+                args.contains(&"--no-data-checksums"),
+                expected,
+                "{pg_version}: {args:?}"
+            );
+        }
+    }
+}
+
+/// Tests of what only 19 has, against a real 19 server, without the neon library.
+#[cfg(test)]
+mod v19_tests {
+    use std::fs;
+
+    use postgres_ffi::v19::bindings::{CheckPoint, ControlFileData};
+    use utils::lsn::Lsn;
+
+    use super::*;
+
+    fn conf(test_name: &str) -> Conf {
+        let top_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..");
+        let cfg = Conf {
+            pg_version: PgMajorVersion::PG19,
+            pg_distrib_dir: top_path.join("pg_install"),
+            datadir: top_path.join(format!("test_output/{test_name}-v19")),
+        };
+        if cfg.datadir.exists() {
+            fs::remove_dir_all(&cfg.datadir).unwrap();
+        }
+        cfg
+    }
+
+    fn read_control(cfg: &Conf) -> (Vec<u8>, ControlFileData) {
+        let bytes = fs::read(cfg.datadir.join("global/pg_control")).unwrap();
+        let control = ControlFileData::decode(&bytes).unwrap();
+        (bytes, control)
+    }
+
+    /// initdb's shutdown checkpoint has logical decoding off (wal_level=replica); a
+    /// checkpoint taken with wal_level=logical has it on, in pg_control and in the
+    /// checkpoint record.
+    #[test]
+    fn v19_checkpoint_logical_decoding_enabled() {
+        let cfg = conf("v19_checkpoint_logical_decoding_enabled");
+        cfg.initdb().unwrap();
+        let (_, control) = read_control(&cfg);
+        assert!(!control.checkPointCopy.logicalDecodingEnabled);
+
+        let srv = cfg
+            .start_server_with_config(&["wal_level=logical"])
+            .unwrap();
+        let mut client = srv.connect_with_timeout().unwrap();
+        client.batch_execute("CHECKPOINT").unwrap();
+        drop(client);
+        srv.kill();
+
+        let (_, control) = read_control(&cfg);
+        assert!(control.checkPointCopy.logicalDecodingEnabled);
+        assert_eq!(control.checkPointCopy.wal_level, 2); // WAL_LEVEL_LOGICAL
+
+        // The same checkpoint, decoded from its WAL record
+        let checkpoint_lsn = Lsn(control.checkPoint);
+        let segno = checkpoint_lsn.segment_number(WAL_SEGMENT_SIZE);
+        let path = cfg
+            .wal_dir()
+            .join(postgres_ffi::XLogFileName(1, segno, WAL_SEGMENT_SIZE));
+        let wal = fs::read(path).unwrap();
+        let mut decoder =
+            postgres_ffi::waldecoder::WalStreamDecoder::new(checkpoint_lsn, PgMajorVersion::PG19);
+        decoder.feed_bytes(&wal[checkpoint_lsn.segment_offset(WAL_SEGMENT_SIZE)..]);
+        let (_, record) = decoder.poll_decode().unwrap().unwrap();
+        let mut decoded = postgres_ffi::walrecord::DecodedWALRecord::default();
+        postgres_ffi::walrecord::decode_wal_record(record, &mut decoded, PgMajorVersion::PG19)
+            .unwrap();
+        assert_eq!(decoded.xl_rmid, postgres_ffi::pg_constants::RM_XLOG_ID);
+        assert_eq!(
+            decoded.xl_info & postgres_ffi::pg_constants::XLR_RMGR_INFO_MASK,
+            postgres_ffi::pg_constants::XLOG_CHECKPOINT_ONLINE
+        );
+        let checkpoint = CheckPoint::decode(&decoded.record[decoded.main_data_offset..]).unwrap();
+        assert!(checkpoint.logicalDecodingEnabled);
+    }
+
+    /// The pg_control that the pageserver generates for a 19 compute: 19's versions, and
+    /// no data checksums, the current and the initdb-time state both, even if the source
+    /// control file had them on.
+    #[test]
+    fn v19_generated_pg_control() {
+        let cfg = conf("v19_generated_pg_control");
+        cfg.initdb().unwrap();
+        let (_, mut control) = read_control(&cfg);
+        control.data_checksum_version = 1;
+        control.data_checksum_version_init = 1;
+        let source = control.encode();
+        let checkpoint_bytes = control.checkPointCopy.encode().unwrap();
+        let lsn = Lsn(control.checkPoint);
+
+        let (generated, system_id, _) = postgres_ffi::generate_pg_control(
+            &source,
+            &checkpoint_bytes,
+            lsn,
+            PgMajorVersion::PG19,
+        )
+        .unwrap();
+        let generated = ControlFileData::decode(&generated).unwrap();
+        assert_eq!(system_id, control.system_identifier);
+        assert_eq!(generated.pg_control_version, 1905);
+        assert_eq!(generated.catalog_version_no, 202610061);
+        assert_eq!(generated.data_checksum_version, 0);
+        assert_eq!(generated.data_checksum_version_init, 0);
     }
 }

@@ -136,3 +136,6 @@ pub const HEAP_UPDATE_BLKREF_VM_NEW: u8 = 2;
 pub const HEAP_UPDATE_BLKREF_VM_OLD: u8 = 3;
 pub const HEAP_LOCK_BLKREF_HEAP: u8 = 0;
 pub const HEAP_LOCK_BLKREF_VM: u8 = 1;
+
+/// pg_control has no data_checksum_version_init before 19: nothing to clear.
+pub fn clear_data_checksum_version_init(_pg_control: &mut ControlFileData) {}

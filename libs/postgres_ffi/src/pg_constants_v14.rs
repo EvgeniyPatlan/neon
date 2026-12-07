@@ -39,3 +39,6 @@ pub const PGDATA_SUBDIRS: [&str; 22] = [
 pub fn bkpimg_is_compressed(bimg_info: u8) -> bool {
     (bimg_info & BKPIMAGE_IS_COMPRESSED) != 0
 }
+
+/// pg_control has no data_checksum_version_init before 19: nothing to clear.
+pub fn clear_data_checksum_version_init(_pg_control: &mut ControlFileData) {}

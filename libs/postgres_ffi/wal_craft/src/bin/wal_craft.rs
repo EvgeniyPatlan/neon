@@ -145,7 +145,11 @@ fn verify_cli() {
 
 #[test]
 fn parses_pg_version() {
-    for (arg, expected) in [("17", PgMajorVersion::PG17), ("18", PgMajorVersion::PG18)] {
+    for (arg, expected) in [
+        ("17", PgMajorVersion::PG17),
+        ("18", PgMajorVersion::PG18),
+        ("19", PgMajorVersion::PG19),
+    ] {
         let matches = cli()
             .try_get_matches_from([
                 "wal_craft",

@@ -185,6 +185,8 @@ pub fn generate_pg_control(
     // have valid ones. So the compute must not verify them, even if the data was imported
     // from a data directory with data checksums enabled, the default since PostgreSQL 18.
     pg_control.data_checksum_version = 0;
+    // 19 also keeps the state initdb chose (data_checksum_version_init)
+    super::bindings::clear_data_checksum_version_init(&mut pg_control);
 
     Ok((pg_control.encode(), pg_control.system_identifier, was_shutdown))
 }
@@ -435,6 +437,8 @@ impl CheckPoint {
             modified = true;
         }
 
+        // MultiXactOffset is u32 up to 18 (where `as u32` is a no-op) and u64 since 19
+        #[allow(clippy::unnecessary_cast)]
         let offset_advanced = if MultiXactOffset::BITS == 32 {
             multi_offset.wrapping_sub(self.nextMultiOffset) as u32 as i32 > 0
         } else {

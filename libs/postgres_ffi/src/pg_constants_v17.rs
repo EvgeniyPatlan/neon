@@ -57,3 +57,6 @@ pub const XLOG_HEAP2_PRUNE_VACUUM_CLEANUP: u8 = 0x30;
 
 pub const XLOG_OVERWRITE_CONTRECORD: u8 = 0xD0;
 pub const XLOG_CHECKPOINT_REDO: u8 = 0xE0;
+
+/// pg_control has no data_checksum_version_init before 19: nothing to clear.
+pub fn clear_data_checksum_version_init(_pg_control: &mut ControlFileData) {}

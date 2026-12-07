@@ -1,9 +1,38 @@
-// Postgres 19.0. Every constant here is the same as for 18 and was checked against REL_19_0:
-// the database record kinds (dbcommands_xlog.h), the backup image flags (xlogrecord.h), the
-// size of RelMapFile (relmapper.c), the data directory's subdirectories (initdb.c), and the
-// heap2 prune record kinds (heapam_xlog.h; 19 dropped XLOG_HEAP2_VISIBLE, 0x40, which the
-// decoder never decoded). What 19 changed lives in pg_constants.rs and walrecord.rs instead,
-// where several versions share it: 64-bit multixact offsets and the new xlog record kinds.
+// Postgres 19 constants. Same item names as pg_constants_v18.rs.
+//
+// WAL and control file changes from REL_18_7 to REL_19_0 (the Neon fork
+// REL_19_STABLE_neon cd85af729cb), read from the same headers as the list in
+// pg_constants_v18.rs:
+//
+// - XLOG_PAGE_MAGIC (xlog_internal.h): 0xD118 -> 0xD122 (bindgen).
+// - XLP_BKP_REMOVABLE (0x0004) is gone; XLP_FIRST_IS_OVERWRITE_CONTRECORD moved
+//   from 0x0008 to 0x0004 and XLP_ALL_FLAGS is 0x0007. xlog_utils.rs makes
+//   XLP_BKP_REMOVABLE 0 on 19, so generated page headers never set 0x0004.
+// - PG_CONTROL_VERSION (pg_control.h): 1800 -> 1905.
+// - CATALOG_VERSION_NO (catversion.h): 202506291 -> 202610061.
+// - CheckPoint: new `bool logicalDecodingEnabled` after wal_level (bindgen).
+// - ControlFileData: new `uint32 slru_pages_per_segment` and
+//   `uint32 data_checksum_version_init` (before data_checksum_version)
+//   (bindgen). See clear_data_checksum_version_init below.
+// - New XLOG record kinds (pg_control.h): XLOG_ASSIGN_LSN (0xC0, no data)
+//   and XLOG_LOGICAL_DECODING_STATUS_CHANGE (0xF0, one bool).
+// - XLOG_CHECKPOINT_REDO now carries xl_checkpoint_redo { int wal_level }
+//   (walrecord::v19::XlCheckpointRedo).
+// - MultiXactOffset (c.h) is 64 bits wide (bindgen): xl_multixact_create has
+//   4 bytes of padding before moff, xl_multixact_truncate is
+//   {oldestMultiDB, oldestMulti, oldestOffset} (walrecord::v19), and an
+//   offsets page holds BLCKSZ / 8 offsets.
+// - heapam_xlog.h: XLOG_HEAP2_VISIBLE (0x40) and xl_heap_visible are gone;
+//   xl_heap_prune.flags is uint16 (the `reason` byte is gone) and may carry
+//   XLHP_VM_ALL_VISIBLE / XLHP_VM_ALL_FROZEN with a VM block; new
+//   XLH_DELETE_NO_LOGICAL. Decoding these is the storage task's.
+// - RepOriginId (origin.h) was renamed ReplOriginId (build.rs allowlists both).
+// - Unchanged: rmgr ids, XLogRecord and block headers (BKPBLOCK_*, BKPIMAGE_*),
+//   xl_end_of_recovery, xl_parameter_change, the xl_heap_* structs decoded in
+//   walrecord.rs, xl_xact_* (xl_xact_stats_item stays 16 bytes),
+//   xl_smgr_*, xl_dbase_*, RelMapFile, the initdb subdirectory list, the
+//   HEAP_*_BLKREF_* ids, and access/neon_xlog.h (byte-identical to 18's).
+//
 use crate::PgMajorVersion;
 
 pub const MY_PGVERSION: PgMajorVersion = PgMajorVersion::PG19;
@@ -63,3 +92,30 @@ pub const XLOG_HEAP2_PRUNE_VACUUM_CLEANUP: u8 = 0x30;
 
 pub const XLOG_OVERWRITE_CONTRECORD: u8 = 0xD0;
 pub const XLOG_CHECKPOINT_REDO: u8 = 0xE0;
+
+
+// Items 18 has too.
+
+/// sizeof(xl_xact_stats_item) in xact.h, unchanged from 18.
+pub const SIZEOF_XL_XACT_STATS_ITEM: usize = 16;
+
+/// Block ids of upstream RM_HEAP / RM_HEAP2 records (heapam_xlog.h), unchanged from 18.
+pub const HEAP_INSERT_BLKREF_HEAP: u8 = 0;
+pub const HEAP_INSERT_BLKREF_VM: u8 = 1;
+pub const HEAP_MULTI_INSERT_BLKREF_HEAP: u8 = 0;
+pub const HEAP_MULTI_INSERT_BLKREF_VM: u8 = 1;
+pub const HEAP_DELETE_BLKREF_HEAP: u8 = 0;
+pub const HEAP_DELETE_BLKREF_VM: u8 = 1;
+pub const HEAP_UPDATE_BLKREF_HEAP_NEW: u8 = 0;
+pub const HEAP_UPDATE_BLKREF_HEAP_OLD: u8 = 1;
+pub const HEAP_UPDATE_BLKREF_VM_NEW: u8 = 2;
+pub const HEAP_UPDATE_BLKREF_VM_OLD: u8 = 3;
+pub const HEAP_LOCK_BLKREF_HEAP: u8 = 0;
+pub const HEAP_LOCK_BLKREF_VM: u8 = 1;
+
+/// Zero the initdb-time data checksum state that 19 keeps beside the current one
+/// (data_checksum_version). Neon does not maintain page checksums, so the pg_control
+/// it generates must not claim them in either field.
+pub fn clear_data_checksum_version_init(pg_control: &mut ControlFileData) {
+    pg_control.data_checksum_version_init = 0;
+}

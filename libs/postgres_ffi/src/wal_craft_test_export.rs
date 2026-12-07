@@ -4,3 +4,4 @@ pub use super::PG_MAJORVERSION;
 pub use super::xlog_utils::*;
 pub use super::bindings::*;
 pub use crate::WAL_SEGMENT_SIZE;
+pub use super::wal_generator::{LogicalMessageGenerator, WalGenerator};
