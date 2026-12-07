@@ -760,7 +760,7 @@ lfc_prewarm(FileCacheState* fcs, uint32 n_workers)
 	fcs_size = VARSIZE(fcs);
 	if (FILE_CACHE_STATE_SIZE(fcs) != fcs_size)
 	{
-		elog(ERROR, "LFC: Invalid file cache state size: %u vs. %u", (unsigned)FILE_CACHE_STATE_SIZE(fcs), VARSIZE(fcs));
+		elog(ERROR, "LFC: Invalid file cache state size: %u vs. %u", (unsigned)FILE_CACHE_STATE_SIZE(fcs), (unsigned) VARSIZE(fcs));
 	}
 
 	fcs_chunk_size_log = fcs->chunk_size_log;

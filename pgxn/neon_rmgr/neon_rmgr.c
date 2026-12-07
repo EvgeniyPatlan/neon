@@ -240,8 +240,16 @@ redo_neon_heap_insert(XLogReaderState *record)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, blkno, &vmbuffer);
+#if PG_MAJORVERSION_NUM >= 19
+		/* 19's visibilitymap_clear() expects the caller to hold the lock */
+		LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+#endif
 		visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
+#if PG_MAJORVERSION_NUM >= 19
+		UnlockReleaseBuffer(vmbuffer);
+#else
 		ReleaseBuffer(vmbuffer);
+#endif
 		FreeFakeRelcacheEntry(reln);
 	}
 
@@ -360,8 +368,16 @@ redo_neon_heap_delete(XLogReaderState *record)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, blkno, &vmbuffer);
+#if PG_MAJORVERSION_NUM >= 19
+		/* 19's visibilitymap_clear() expects the caller to hold the lock */
+		LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+#endif
 		visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
+#if PG_MAJORVERSION_NUM >= 19
+		UnlockReleaseBuffer(vmbuffer);
+#else
 		ReleaseBuffer(vmbuffer);
+#endif
 		FreeFakeRelcacheEntry(reln);
 	}
 
@@ -461,8 +477,16 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, oldblk, &vmbuffer);
+#if PG_MAJORVERSION_NUM >= 19
+		/* 19's visibilitymap_clear() expects the caller to hold the lock */
+		LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+#endif
 		visibilitymap_clear(reln, oldblk, vmbuffer, VISIBILITYMAP_VALID_BITS);
+#if PG_MAJORVERSION_NUM >= 19
+		UnlockReleaseBuffer(vmbuffer);
+#else
 		ReleaseBuffer(vmbuffer);
+#endif
 		FreeFakeRelcacheEntry(reln);
 	}
 
@@ -545,8 +569,16 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, newblk, &vmbuffer);
+#if PG_MAJORVERSION_NUM >= 19
+		/* 19's visibilitymap_clear() expects the caller to hold the lock */
+		LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+#endif
 		visibilitymap_clear(reln, newblk, vmbuffer, VISIBILITYMAP_VALID_BITS);
+#if PG_MAJORVERSION_NUM >= 19
+		UnlockReleaseBuffer(vmbuffer);
+#else
 		ReleaseBuffer(vmbuffer);
+#endif
 		FreeFakeRelcacheEntry(reln);
 	}
 
@@ -651,6 +683,13 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 		freespace = PageGetHeapFreeSpace(page); /* needed to update FSM below */
 
 		PageSetLSN(page, lsn);
+#if PG_MAJORVERSION_NUM >= 19
+		/*
+		 * As heap_xlog_update() in 19: mark the new page prunable, as for an
+		 * insert (see heap_insert()).
+		 */
+		PageSetPrunable(page, XLogRecGetXid(record));
+#endif
 		MarkBufferDirty(nbuffer);
 	}
 
@@ -704,9 +743,17 @@ redo_neon_heap_lock(XLogReaderState *record)
 		reln = CreateFakeRelcacheEntry(rlocator);
 
 		visibilitymap_pin(reln, block, &vmbuffer);
+#if PG_MAJORVERSION_NUM >= 19
+		/* 19's visibilitymap_clear() expects the caller to hold the lock */
+		LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+#endif
 		visibilitymap_clear(reln, block, vmbuffer, VISIBILITYMAP_ALL_FROZEN);
 
+#if PG_MAJORVERSION_NUM >= 19
+		UnlockReleaseBuffer(vmbuffer);
+#else
 		ReleaseBuffer(vmbuffer);
+#endif
 		FreeFakeRelcacheEntry(reln);
 	}
 
@@ -795,8 +842,16 @@ redo_neon_heap_multi_insert(XLogReaderState *record)
 		Buffer		vmbuffer = InvalidBuffer;
 
 		visibilitymap_pin(reln, blkno, &vmbuffer);
+#if PG_MAJORVERSION_NUM >= 19
+		/* 19's visibilitymap_clear() expects the caller to hold the lock */
+		LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+#endif
 		visibilitymap_clear(reln, blkno, vmbuffer, VISIBILITYMAP_VALID_BITS);
+#if PG_MAJORVERSION_NUM >= 19
+		UnlockReleaseBuffer(vmbuffer);
+#else
 		ReleaseBuffer(vmbuffer);
+#endif
 		FreeFakeRelcacheEntry(reln);
 	}
 

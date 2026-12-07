@@ -40,31 +40,39 @@ neon_rm_decode(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 
 	/*
 	 * If we don't have snapshot or we are just fast-forwarding, there is no
-	 * point in decoding data changes.
+	 * point in decoding data changes. However, it's crucial to build the base
+	 * snapshot during fast-forward mode (as is done in
+	 * SnapBuildProcessChange()) because we require the snapshot's xmin when
+	 * determining the candidate catalog_xmin for the replication slot. See
+	 * SnapBuildProcessRunningXacts(). As heap_decode() does since upstream
+	 * aaf9e95e876 ("Fix xmin advancement during fast_forward decoding").
 	 */
-	if (SnapBuildCurrentState(builder) < SNAPBUILD_FULL_SNAPSHOT ||
-		ctx->fast_forward)
+	if (SnapBuildCurrentState(builder) < SNAPBUILD_FULL_SNAPSHOT)
 		return;
 
 	switch (info)
 	{
 		case XLOG_NEON_HEAP_INSERT:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward)
 				DecodeNeonInsert(ctx, buf);
 			break;
 		case XLOG_NEON_HEAP_DELETE:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward)
 				DecodeNeonDelete(ctx, buf);
 			break;
 		case XLOG_NEON_HEAP_UPDATE:
 		case XLOG_NEON_HEAP_HOT_UPDATE:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward)
 				DecodeNeonUpdate(ctx, buf);
 			break;
 		case XLOG_NEON_HEAP_LOCK:
 			break;
 		case XLOG_NEON_HEAP_MULTI_INSERT:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward)
 				DecodeNeonMultiInsert(ctx, buf);
 			break;
 		default:
@@ -419,6 +427,16 @@ DecodeXLogTuple(char *data, Size len, ReorderBufferTupleBuf *tuple)
 #define ReorderBufferGetTupleBuf ReorderBufferAllocTupleBuf
 #endif
 
+#if PG_MAJORVERSION_NUM >= 19
+/*
+ * As heap_decode() in 19: a REPACK (CONCURRENTLY) worker decodes only the
+ * changes of the relation it repacks.
+ */
+#define NeonChangeUseful(buf) (!change_useless_for_repack(buf))
+#else
+#define NeonChangeUseful(buf) true
+#endif
+
 /* individual record(group)'s handlers */
 static void DecodeNeonInsert(LogicalDecodingContext *ctx, XLogRecordBuffer *buf);
 static void DecodeNeonUpdate(LogicalDecodingContext *ctx, XLogRecordBuffer *buf);
@@ -440,31 +458,43 @@ neon_rm_decode(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 
 	/*
 	 * If we don't have snapshot or we are just fast-forwarding, there is no
-	 * point in decoding data changes.
+	 * point in decoding data changes. However, it's crucial to build the base
+	 * snapshot during fast-forward mode (as is done in
+	 * SnapBuildProcessChange()) because we require the snapshot's xmin when
+	 * determining the candidate catalog_xmin for the replication slot. See
+	 * SnapBuildProcessRunningXacts(). As heap_decode() does since upstream
+	 * aaf9e95e876 ("Fix xmin advancement during fast_forward decoding").
 	 */
-	if (SnapBuildCurrentState(builder) < SNAPBUILD_FULL_SNAPSHOT ||
-		ctx->fast_forward)
+	if (SnapBuildCurrentState(builder) < SNAPBUILD_FULL_SNAPSHOT)
 		return;
 
 	switch (info)
 	{
 		case XLOG_NEON_HEAP_INSERT:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward &&
+				NeonChangeUseful(buf))
 				DecodeNeonInsert(ctx, buf);
 			break;
 		case XLOG_NEON_HEAP_DELETE:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward &&
+				NeonChangeUseful(buf))
 				DecodeNeonDelete(ctx, buf);
 			break;
 		case XLOG_NEON_HEAP_UPDATE:
 		case XLOG_NEON_HEAP_HOT_UPDATE:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward &&
+				NeonChangeUseful(buf))
 				DecodeNeonUpdate(ctx, buf);
 			break;
 		case XLOG_NEON_HEAP_LOCK:
 			break;
 		case XLOG_NEON_HEAP_MULTI_INSERT:
-			if (SnapBuildProcessChange(builder, xid, buf->origptr))
+			if (SnapBuildProcessChange(builder, xid, buf->origptr) &&
+				!ctx->fast_forward &&
+				NeonChangeUseful(buf))
 				DecodeNeonMultiInsert(ctx, buf);
 			break;
 		default:
@@ -555,6 +585,16 @@ DecodeNeonDelete(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 
 	xlrec = (xl_neon_heap_delete *) XLogRecGetData(r);
 
+#if PG_MAJORVERSION_NUM >= 19
+	/*
+	 * As DecodeDelete() in 19: skip changes that were marked as ignorable at
+	 * origin (relations not visible to other transactions, such as the
+	 * transient table during concurrent repack).
+	 */
+	if (xlrec->flags & XLH_DELETE_NO_LOGICAL)
+		return;
+#endif
+
 	/* only interested in our database */
 	XLogRecGetBlockTag(r, 0, &target_locator, NULL, NULL);
 	if (target_locator.dbOid != ctx->slot->data.database)
@@ -612,6 +652,17 @@ DecodeNeonUpdate(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 	RelFileLocator target_locator;
 
 	xlrec = (xl_neon_heap_update *) XLogRecGetData(r);
+
+#if PG_MAJORVERSION_NUM >= 19
+	/*
+	 * As DecodeUpdate() in 19: ignore update records without a new tuple.
+	 * This happens when the update is done on a catalog relation, or when the
+	 * caller of heap_update() asked for the change not to be decoded, as
+	 * REPACK (CONCURRENTLY) does for the transient heap.
+	 */
+	if (!(xlrec->flags & XLH_UPDATE_CONTAINS_NEW_TUPLE))
+		return;
+#endif
 
 	/* only interested in our database */
 	XLogRecGetBlockTag(r, 0, &target_locator, NULL, NULL);

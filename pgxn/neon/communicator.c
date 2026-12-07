@@ -2407,6 +2407,18 @@ communicator_read_slru_segment(SlruKind kind, int64 segno, neon_request_lsns *re
 	NeonResponse *resp = NULL;
 	NeonGetSlruSegmentRequest request;
 
+	/*
+	 * The request carries the segment number, not the file name, so 19's
+	 * 15-hex-digit multixact members names map to the same number as on the
+	 * pageserver. The protocol's segno is 32 bits wide: refuse a larger one
+	 * rather than ask for the wrong segment.
+	 */
+	if (segno < 0 || segno > PG_INT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("SLRU segment number " INT64_FORMAT " (kind %d) is out of the range neon can download",
+						segno, (int) kind)));
+
 	request = (NeonGetSlruSegmentRequest) {
 		.hdr.tag = T_NeonGetSlruSegmentRequest,
 		.hdr.lsn = request_lsns->request_lsn,

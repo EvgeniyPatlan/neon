@@ -25,7 +25,9 @@
 #include "storage/fd.h"
 #include "utils/builtins.h"
 #include "utils/timestamp.h"
+#if PG_MAJORVERSION_NUM >= 16
 #include "varatt.h"
+#endif
 #include "utils/pg_lsn.h"
 #include "utils/rel.h"
 #include "utils/varlena.h"
