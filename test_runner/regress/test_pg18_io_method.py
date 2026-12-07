@@ -1,11 +1,11 @@
 """
-Postgres 18: Neon only works with io_method=sync.
+Postgres 18 and 19: Neon only works with io_method=sync.
 
 Neon's smgr completes reads synchronously in smgr_startreadv() over the
 backend's own pageserver connection, so it can't hand them to IO workers or
 io_uring. The neon extension refuses to start with any other io_method, and
 compute_ctl always writes io_method=sync into the postgresql.conf it generates
-for a v18 compute, overriding the spec.
+for a v18 or v19 compute, overriding the spec.
 """
 
 from __future__ import annotations
@@ -24,7 +24,9 @@ if TYPE_CHECKING:
     from fixtures.neon_fixtures import NeonEnv
     from fixtures.port_distributor import PortDistributor
 
-pytestmark = run_only_on_postgres([PgVersion.V18], "io_method exists since Postgres 18")
+pytestmark = run_only_on_postgres(
+    [PgVersion.V18, PgVersion.V19], "io_method exists since Postgres 18"
+)
 
 
 def test_io_method_worker_refused(
@@ -34,7 +36,7 @@ def test_io_method_worker_refused(
     pg_version: PgVersion,
 ):
     """
-    A Postgres 18 server that preloads neon with io_method=worker must not
+    A Postgres 18 or 19 server that preloads neon with io_method=worker must not
     start, and must say why.
 
     This starts postgres directly: an endpoint started through compute_ctl

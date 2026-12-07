@@ -134,6 +134,7 @@ fn parse_pg_version(human_version: &str) -> PgMajorVersion {
             "16" => return PG16,
             "17" => return PG17,
             "18" => return PG18,
+            "19" => return PG19,
             _ => {}
         },
         _ => {}
@@ -351,6 +352,13 @@ mod tests {
         );
         assert_eq!(parse_pg_version("PostgreSQL 18devel"), PG18);
 
+        assert_eq!(parse_pg_version("PostgreSQL 19.0"), PG19);
+        assert_eq!(
+            parse_pg_version("PostgreSQL 19.0 (cd85af729cb72932fea17b5fdda488faacf43ae9)"),
+            PG19
+        );
+        assert_eq!(parse_pg_version("PostgreSQL 19devel"), PG19);
+
         assert_eq!(parse_pg_version("PostgreSQL 16devel"), PG16);
         assert_eq!(parse_pg_version("PostgreSQL 16beta1"), PG16);
         assert_eq!(parse_pg_version("PostgreSQL 16rc2"), PG16);
@@ -361,6 +369,12 @@ mod tests {
     #[should_panic]
     fn test_parse_pg_unsupported_version() {
         parse_pg_version("PostgreSQL 13.14");
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_parse_pg_unsupported_newer_version() {
+        parse_pg_version("PostgreSQL 20.0");
     }
 
     #[test]

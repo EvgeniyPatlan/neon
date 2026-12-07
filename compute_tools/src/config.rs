@@ -25,7 +25,7 @@ use utils::shard::{ShardIndex, ShardNumber};
 /// (`params.pgversion`, e.g. "v18"), after everything that comes from the
 /// spec, so that they override the spec.
 ///
-/// Postgres 18: Neon's smgr only works with synchronous I/O. Reads complete
+/// Postgres 18 and later: Neon's smgr only works with synchronous I/O. Reads complete
 /// in `smgr_startreadv` through the pageserver connection of the backend
 /// itself, and the read stream only issues Neon prefetch with
 /// `io_method = sync`. The neon extension refuses to start with any other
@@ -39,7 +39,7 @@ pub(crate) fn forced_pg_settings(pgversion: &str) -> &'static [(&'static str, &'
 
 /// Extra initdb arguments for a Postgres major version (`params.pgversion`).
 ///
-/// Postgres 18's initdb enables data checksums by default. Neon doesn't
+/// Postgres 18's initdb (and 19's) enables data checksums by default. Neon doesn't
 /// maintain checksums (pages are reconstructed by WAL redo), so keep them off
 /// as on earlier versions.
 pub(crate) fn initdb_version_args(pgversion: &str) -> &'static [&'static str] {
@@ -550,6 +550,30 @@ mod tests {
         assert_eq!(initdb_version_args("v18"), &["--no-data-checksums"]);
         assert!(initdb_version_args("v17").is_empty());
         assert!(initdb_version_args("v14").is_empty());
+    }
+
+    #[test]
+    fn v19_conf_sets_io_method_sync() {
+        let conf = generate_conf("v19_default", "v19", &test_spec(None));
+        assert_eq!(
+            effective_setting(&conf, "io_method").as_deref(),
+            Some("sync")
+        );
+    }
+
+    #[test]
+    fn v19_conf_overrides_io_method_from_spec() {
+        let conf = generate_conf("v19_worker", "v19", &test_spec(Some("worker")));
+        assert_eq!(
+            effective_setting(&conf, "io_method").as_deref(),
+            Some("sync")
+        );
+    }
+
+    #[test]
+    fn initdb_args_disable_checksums_on_v19() {
+        assert_eq!(initdb_version_args("v19"), &["--no-data-checksums"]);
+        assert_eq!(initdb_version_args("19"), &["--no-data-checksums"]);
     }
 
     #[test]
