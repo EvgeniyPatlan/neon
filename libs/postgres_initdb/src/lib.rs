@@ -94,9 +94,9 @@ pub async fn do_run_initdb(args: RunInitdbArgs<'_>) -> Result<(), Error> {
         initdb_command.args(["--locale-provider", locale_provider]);
     }
 
-    // initdb enables data checksums by default since 18. Neon runs without
-    // them, as with 17 and earlier: pages that the pageserver reconstructs
-    // through WAL redo carry no valid checksum.
+    // initdb enables data checksums by default since 18 (and 19). Neon runs
+    // without them, as with 17 and earlier: pages that the pageserver
+    // reconstructs through WAL redo carry no valid checksum.
     if pg_version >= PgMajorVersion::PG18 {
         initdb_command.arg("--no-data-checksums");
     }

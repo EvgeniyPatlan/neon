@@ -3227,9 +3227,17 @@ impl NextMultiXactOffset {
         if !sets_next_multixact_offset(pg_version) {
             return Ok(None);
         }
+        // Task 5b: since 19 an offsets entry is 8 bytes (1024 per page) and
+        // the offset is 64 bits wide. Until 5b ports this, leave the entry of
+        // a 19 timeline alone rather than write a 4-byte value into it.
+        if pg_version >= PgMajorVersion::PG19 {
+            return Ok(None);
+        }
+        #[allow(clippy::unnecessary_cast)]
         let (next_multi, next_offset) = dispatch_pgversion!(pg_version, {
             let checkpoint = pgv::CheckPoint::decode(checkpoint)?;
-            (checkpoint.nextMulti, checkpoint.nextMultiOffset)
+            // Task 5b: only reached for 14-18, where the offset is 32 bits.
+            (checkpoint.nextMulti, checkpoint.nextMultiOffset as u32)
         });
         // No multixids have been created yet.
         if next_multi == pg_constants::FIRST_MULTIXACT_ID && next_offset == 0 {

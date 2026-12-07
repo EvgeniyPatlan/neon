@@ -38,7 +38,7 @@ impl Env {
     /// enable fsyncing.
     pub fn new(fsync: bool) -> anyhow::Result<Self> {
         // PG17 by default; the WAL path is version-generic apart from the
-        // page magic, and PG18 is covered through with_pg_version().
+        // page magic, and PG18 and PG19 are covered through with_pg_version().
         Self::with_pg_version(fsync, PgMajorVersion::PG17)
     }
 

@@ -2186,6 +2186,7 @@ mod tests {
             (16, PgMajorVersion::PG16),
             (17, PgMajorVersion::PG17),
             (18, PgMajorVersion::PG18),
+            (19, PgMajorVersion::PG19),
         ] {
             let req: TimelineCreateRequest = serde_json::from_value(json!({
                 "new_timeline_id": "11223344556677881122334455667788",
@@ -2203,8 +2204,8 @@ mod tests {
         }
         let bad: Result<TimelineCreateRequest, _> = serde_json::from_value(json!({
             "new_timeline_id": "11223344556677881122334455667788",
-            "pg_version": 19,
+            "pg_version": 20,
         }));
-        assert!(bad.is_err(), "19 is not a supported major");
+        assert!(bad.is_err(), "20 is not a supported major");
     }
 }

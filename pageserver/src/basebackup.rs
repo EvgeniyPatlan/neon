@@ -910,6 +910,10 @@ fn new_tar_header_dir(path: &str) -> anyhow::Result<Header> {
 
 /// The SLRU segments that the next XID, multixid and multixact member go to,
 /// i.e. the segments that the compute writes to first.
+// Task 5b: MultiXactOffset is 64 bits wide since 19 and an offsets page holds
+// 1024 offsets there, not MULTIXACT_OFFSETS_PER_PAGE. The offset is only
+// widened here so that 19 compiles.
+#[allow(clippy::unnecessary_cast)]
 fn current_slru_segments(
     pg_version: PgMajorVersion,
     checkpoint: &[u8],
@@ -919,7 +923,7 @@ fn current_slru_segments(
         (
             checkpoint.nextXid.value as u32,
             checkpoint.nextMulti,
-            checkpoint.nextMultiOffset,
+            checkpoint.nextMultiOffset as u64,
         )
     });
     let segno = |pageno: u32| pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
@@ -934,7 +938,7 @@ fn current_slru_segments(
         ),
         (
             SlruKind::MultiXactMembers,
-            segno(next_multi_offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u32),
+            segno((next_multi_offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u64) as u32),
         ),
     ])
 }

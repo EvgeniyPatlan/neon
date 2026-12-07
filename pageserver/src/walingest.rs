@@ -64,9 +64,13 @@ impl CheckPoint {
         enum_pgversion_dispatch!(self, CheckPoint, cp, { cp.update_next_xid(xid) })
     }
 
+    // Task 5b: MultiXactOffset is 64 bits wide since 19, and the callers
+    // still pass 32-bit offsets decoded with the 14-18 record layout. This
+    // only widens the value so that 19 compiles.
+    #[allow(clippy::unnecessary_cast)]
     pub fn update_next_multixid(&mut self, multi_xid: u32, multi_offset: u32) -> bool {
         enum_pgversion_dispatch!(self, CheckPoint, cp, {
-            cp.update_next_multixid(multi_xid, multi_offset)
+            cp.update_next_multixid(multi_xid, multi_offset as pgv::bindings::MultiXactOffset)
         })
     }
 }
@@ -1298,7 +1302,7 @@ impl WalIngest {
         let pg_version = modification.tline.pg_version;
 
         // CheckPoint.wal_level exists since 17. xl_parameter_change and
-        // xl_end_of_recovery are unchanged in 18.
+        // xl_end_of_recovery are unchanged in 18 and 19.
         if info == pg_constants::XLOG_PARAMETER_CHANGE {
             match &mut self.checkpoint {
                 CheckPoint::V17(cp) => {
@@ -1307,6 +1311,10 @@ impl WalIngest {
                 }
                 CheckPoint::V18(cp) => {
                     cp.wal_level = v18::XlParameterChange::decode(&mut buf).wal_level;
+                    self.checkpoint_modified = true;
+                }
+                CheckPoint::V19(cp) => {
+                    cp.wal_level = v19::XlParameterChange::decode(&mut buf).wal_level;
                     self.checkpoint_modified = true;
                 }
                 CheckPoint::V14(_) | CheckPoint::V15(_) | CheckPoint::V16(_) => {}
@@ -1321,7 +1329,41 @@ impl WalIngest {
                     cp.wal_level = v18::XlEndOfRecovery::decode(&mut buf).wal_level;
                     self.checkpoint_modified = true;
                 }
+                CheckPoint::V19(cp) => {
+                    cp.wal_level = v19::XlEndOfRecovery::decode(&mut buf).wal_level;
+                    self.checkpoint_modified = true;
+                }
                 CheckPoint::V14(_) | CheckPoint::V15(_) | CheckPoint::V16(_) => {}
+            }
+        } else if info == pg_constants::XLOG_LOGICAL_DECODING_STATUS_CHANGE {
+            // Postgres 19: the checkpoint also records whether logical
+            // decoding is on. The record's data is the new status, one bool
+            // (xlog.c, xlog_redo()). The decoder checks its size.
+            if let CheckPoint::V19(cp) = &mut self.checkpoint {
+                cp.logicalDecodingEnabled = buf.get_u8() != 0;
+                self.checkpoint_modified = true;
+            }
+        }
+        // XLOG_ASSIGN_LSN and XLOG_CHECKPOINT_REDO (whose data is wal_level
+        // since 19) change nothing here, as in xlog_redo().
+
+        // Postgres 19: a checkpoint record also carries whether logical
+        // decoding is on, which the kept checkpoint takes from it. The
+        // dispatch below reads the record's bytes too; this reads them first,
+        // without consuming them.
+        if info == pg_constants::XLOG_CHECKPOINT_ONLINE
+            || info == pg_constants::XLOG_CHECKPOINT_SHUTDOWN
+        {
+            if let CheckPoint::V19(cp) = &mut self.checkpoint {
+                let size = postgres_ffi::v19::xlog_utils::SIZEOF_CHECKPOINT;
+                let bytes = buf.get(..size).ok_or_else(|| {
+                    WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+                        "checkpoint record has {} bytes of data, expected {size}",
+                        buf.len()
+                    ))
+                })?;
+                let xlog_checkpoint = postgres_ffi::v19::CheckPoint::decode(bytes)?;
+                cp.logicalDecodingEnabled = xlog_checkpoint.logicalDecodingEnabled;
             }
         }
 
@@ -1586,7 +1628,7 @@ impl WalIngest {
                 use utils::rate_limit::RateLimit;
 
                 struct RateLimitPerPgVersion {
-                    rate_limiters: [Lazy<Mutex<RateLimit>>; 5],
+                    rate_limiters: [Lazy<Mutex<RateLimit>>; 6],
                 }
 
                 impl RateLimitPerPgVersion {
@@ -1594,7 +1636,7 @@ impl WalIngest {
                         Self {
                             rate_limiters: [const {
                                 Lazy::new(|| Mutex::new(RateLimit::new(Duration::from_secs(30))))
-                            }; 5],
+                            }; 6],
                         }
                     }
 
@@ -1603,7 +1645,7 @@ impl WalIngest {
                         pg_version: PgMajorVersion,
                     ) -> Option<&Lazy<Mutex<RateLimit>>> {
                         const MIN_PG_VERSION: u32 = PgMajorVersion::PG14.major_version_num();
-                        const MAX_PG_VERSION: u32 = PgMajorVersion::PG18.major_version_num();
+                        const MAX_PG_VERSION: u32 = PgMajorVersion::PG19.major_version_num();
                         let pg_version = pg_version.major_version_num();
 
                         if pg_version < MIN_PG_VERSION || pg_version > MAX_PG_VERSION {
@@ -2839,7 +2881,11 @@ mod tests {
     /// the persisted checkpoint has had since v17 (CheckPoint.wal_level).
     #[tokio::test]
     async fn test_wal_level_records_update_checkpoint() -> Result<()> {
-        for pg_version in [PgMajorVersion::PG17, PgMajorVersion::PG18] {
+        for pg_version in [
+            PgMajorVersion::PG17,
+            PgMajorVersion::PG18,
+            PgMajorVersion::PG19,
+        ] {
             let (tenant, ctx) = TenantHarness::create(leak(format!(
                 "test_wal_level_records_update_checkpoint_{pg_version}"
             )))
@@ -2916,8 +2962,135 @@ mod tests {
         match cp {
             CheckPoint::V17(cp) => cp.wal_level,
             CheckPoint::V18(cp) => cp.wal_level,
+            CheckPoint::V19(cp) => cp.wal_level,
             _ => panic!("CheckPoint has no wal_level before v17"),
         }
+    }
+
+    fn checkpoint_logical_decoding_enabled(cp: &CheckPoint) -> bool {
+        match cp {
+            CheckPoint::V19(cp) => cp.logicalDecodingEnabled,
+            _ => panic!("CheckPoint has no logicalDecodingEnabled before v19"),
+        }
+    }
+
+    async fn ingest_raw_xlog(
+        walingest: &mut WalIngest,
+        tline: &Timeline,
+        info: u8,
+        lsn: Lsn,
+        buf: Bytes,
+        ctx: &RequestContext,
+    ) -> Result<()> {
+        let mut m = tline.begin_modification(lsn);
+        walingest
+            .ingest_raw_xlog_record(RawXlogRecord { info, lsn, buf }, &mut m, ctx)
+            .await?;
+        m.commit(ctx).await?;
+        Ok(())
+    }
+
+    /// 19's XLOG_LOGICAL_DECODING_STATUS_CHANGE (one bool) sets
+    /// CheckPoint.logicalDecodingEnabled in the checkpoint the pageserver
+    /// keeps, as xlog_redo() toggles the logical decoding status.
+    #[tokio::test]
+    async fn v19_logical_decoding_status_change_sets_checkpoint() -> Result<()> {
+        let (tenant, ctx) =
+            TenantHarness::create("v19_logical_decoding_status_change_sets_checkpoint")
+                .await?
+                .load()
+                .await;
+        let tline = tenant
+            .create_test_timeline(TIMELINE_ID, Lsn(8), PgMajorVersion::PG19, &ctx)
+            .await?;
+        let mut walingest = init_walingest_test(&tline, &ctx).await?;
+        assert!(!checkpoint_logical_decoding_enabled(&walingest.checkpoint));
+
+        let info = pg_constants::XLOG_LOGICAL_DECODING_STATUS_CHANGE;
+        ingest_raw_xlog(
+            &mut walingest,
+            &tline,
+            info,
+            Lsn(0x20),
+            Bytes::from_static(&[1]),
+            &ctx,
+        )
+        .await?;
+        assert!(walingest.checkpoint_modified);
+        assert!(checkpoint_logical_decoding_enabled(&walingest.checkpoint));
+
+        ingest_raw_xlog(
+            &mut walingest,
+            &tline,
+            info,
+            Lsn(0x30),
+            Bytes::from_static(&[0]),
+            &ctx,
+        )
+        .await?;
+        assert!(!checkpoint_logical_decoding_enabled(&walingest.checkpoint));
+        Ok(())
+    }
+
+    /// A 19 checkpoint record carries logicalDecodingEnabled, which the kept
+    /// checkpoint takes from it. XLOG_CHECKPOINT_REDO (wal_level) and
+    /// XLOG_ASSIGN_LSN change nothing.
+    #[tokio::test]
+    async fn v19_checkpoint_record_sets_logical_decoding_enabled() -> Result<()> {
+        let (tenant, ctx) =
+            TenantHarness::create("v19_checkpoint_record_sets_logical_decoding_enabled")
+                .await?
+                .load()
+                .await;
+        let tline = tenant
+            .create_test_timeline(TIMELINE_ID, Lsn(8), PgMajorVersion::PG19, &ctx)
+            .await?;
+        let mut walingest = init_walingest_test(&tline, &ctx).await?;
+
+        for (lsn, enabled) in [(Lsn(0x20), true), (Lsn(0x30), false)] {
+            let cp = postgres_ffi::v19::CheckPoint {
+                logicalDecodingEnabled: enabled,
+                wal_level: 3,
+                ..Default::default()
+            };
+            ingest_raw_xlog(
+                &mut walingest,
+                &tline,
+                pg_constants::XLOG_CHECKPOINT_ONLINE,
+                lsn,
+                cp.encode()?,
+                &ctx,
+            )
+            .await?;
+            assert_eq!(
+                checkpoint_logical_decoding_enabled(&walingest.checkpoint),
+                enabled
+            );
+        }
+
+        let before = walingest.checkpoint.encode()?;
+        walingest.checkpoint_modified = false;
+        ingest_raw_xlog(
+            &mut walingest,
+            &tline,
+            postgres_ffi::v19::bindings::XLOG_CHECKPOINT_REDO,
+            Lsn(0x40),
+            Bytes::copy_from_slice(&1i32.to_le_bytes()),
+            &ctx,
+        )
+        .await?;
+        ingest_raw_xlog(
+            &mut walingest,
+            &tline,
+            pg_constants::XLOG_ASSIGN_LSN,
+            Lsn(0x50),
+            Bytes::new(),
+            &ctx,
+        )
+        .await?;
+        assert!(!walingest.checkpoint_modified);
+        assert_eq!(walingest.checkpoint.encode()?, before);
+        Ok(())
     }
 
     /// Bootstrap a timeline from a real initdb of every supported major,
@@ -2982,6 +3155,7 @@ mod tests {
                 PgMajorVersion::PG14 | PgMajorVersion::PG15 | PgMajorVersion::PG16 => 1300,
                 PgMajorVersion::PG17 => 1700,
                 PgMajorVersion::PG18 => 1800,
+                PgMajorVersion::PG19 => 1905,
             };
             dispatch_pgversion!(pg_version, {
                 let cf = pgv::ControlFileData::decode(&pg_control)?;
@@ -2999,6 +3173,15 @@ mod tests {
                 assert_eq!(cf.default_char_signedness, std::ffi::c_char::MIN != 0);
                 assert_eq!(
                     cf.data_checksum_version, 0,
+                    "Neon runs without data checksums"
+                );
+            }
+            if pg_version == PgMajorVersion::PG19 {
+                let cf = postgres_ffi::v19::ControlFileData::decode(&pg_control)?;
+                assert_eq!(cf.default_char_signedness, std::ffi::c_char::MIN != 0);
+                assert_eq!(
+                    (cf.data_checksum_version, cf.data_checksum_version_init),
+                    (0, 0),
                     "Neon runs without data checksums"
                 );
             }

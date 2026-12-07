@@ -15,6 +15,7 @@ mod page_trace;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context;
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, Subcommand};
 use download_remote_object::DownloadRemoteObjectCmd;
@@ -29,7 +30,7 @@ use pageserver::tenant::metadata::TimelineMetadata;
 use pageserver::virtual_file::api::IoMode;
 use pageserver::virtual_file::{self};
 use pageserver_api::shard::TenantShardId;
-use postgres_ffi::ControlFileData;
+use postgres_ffi::{PgMajorVersion, dispatch_pgversion};
 use remote_storage::{RemotePath, RemoteStorageConfig};
 use tokio_util::sync::CancellationToken;
 use utils::id::TimelineId;
@@ -196,15 +197,51 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn read_pg_control_file(control_file_path: &Utf8Path) -> anyhow::Result<()> {
-    let control_file = ControlFileData::decode(&std::fs::read(control_file_path)?)?;
-    println!("{control_file:?}");
-    let control_file_initdb = Lsn(control_file.checkPoint);
+    let (pg_version, control_file, checkpoint) =
+        decode_pg_control(&std::fs::read(control_file_path)?)?;
+    println!("pg_version: {pg_version}");
+    println!("{control_file}");
+    let control_file_initdb = Lsn(checkpoint);
     println!(
         "pg_initdb_lsn: {}, aligned: {}",
         control_file_initdb,
         control_file_initdb.align()
     );
     Ok(())
+}
+
+/// Decodes a pg_control of any supported major. ControlFileData is
+/// version-specific (17 added CheckPoint.wal_level, 18 default_char_signedness,
+/// 19 slru_pages_per_segment and data_checksum_version_init), so the version is
+/// read first from pg_control_version, which follows the u64
+/// system_identifier in every version. Returns the major (the newest one with
+/// that pg_control_version), the decoded ControlFileData and its checkPoint.
+fn decode_pg_control(buf: &[u8]) -> anyhow::Result<(PgMajorVersion, String, u64)> {
+    let pg_control_version = u32::from_ne_bytes(
+        buf.get(8..12)
+            .context("pg_control is too short")?
+            .try_into()?,
+    );
+    let pg_version = PgMajorVersion::ALL
+        .iter()
+        .rev()
+        .copied()
+        .find(|v| pg_control_version_of(*v) == pg_control_version)
+        .with_context(|| format!("unknown pg_control_version {pg_control_version}"))?;
+    dispatch_pgversion!(pg_version, {
+        let cf = pgv::ControlFileData::decode(buf)?;
+        Ok((pg_version, format!("{cf:?}"), cf.checkPoint))
+    })
+}
+
+/// PG_CONTROL_VERSION of each major (catalog/pg_control.h).
+fn pg_control_version_of(pg_version: PgMajorVersion) -> u32 {
+    match pg_version {
+        PgMajorVersion::PG14 | PgMajorVersion::PG15 | PgMajorVersion::PG16 => 1300,
+        PgMajorVersion::PG17 => 1700,
+        PgMajorVersion::PG18 => 1800,
+        PgMajorVersion::PG19 => 1905,
+    }
 }
 
 async fn print_layerfile(path: &Utf8Path) -> anyhow::Result<()> {
@@ -328,6 +365,37 @@ fn strip_subsecond(timestamp: SystemTime) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pagectl reads a pg_control of every major with that major's layout
+    /// (Plan 5 Task 6 review M1). 14, 15 and 16 share pg_control_version 1300
+    /// and the same layout, so they decode as 16.
+    #[test]
+    fn decode_pg_control_of_every_version() {
+        for pg_version in PgMajorVersion::ALL.iter().copied() {
+            let buf = dispatch_pgversion!(pg_version, {
+                pgv::ControlFileData {
+                    system_identifier: 7,
+                    pg_control_version: pg_control_version_of(pg_version),
+                    checkPoint: 0x0123_4568,
+                    ..Default::default()
+                }
+                .encode()
+            });
+            let (decoded_version, debug, checkpoint) =
+                decode_pg_control(&buf).unwrap_or_else(|e| panic!("{pg_version}: {e:#}"));
+            let expected_version = if pg_version < PgMajorVersion::PG16 {
+                PgMajorVersion::PG16
+            } else {
+                pg_version
+            };
+            assert_eq!(decoded_version, expected_version);
+            assert_eq!(checkpoint, 0x0123_4568, "{pg_version}");
+            assert!(debug.contains("system_identifier: 7"), "{debug}");
+        }
+        let mut unknown = vec![0u8; 512];
+        unknown[8..12].copy_from_slice(&1234u32.to_ne_bytes());
+        assert!(decode_pg_control(&unknown).is_err());
+    }
 
     #[test]
     fn test_validate_prefix() {
