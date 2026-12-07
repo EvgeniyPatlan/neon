@@ -36,7 +36,20 @@ SLRU_PAGES_PER_SEGMENT = 32
 # in the pageserver.
 #
 def test_multixact(neon_simple_env: NeonEnv, test_output_dir):
-    env = neon_simple_env
+    check_multixact(neon_simple_env, test_output_dir)
+
+
+#
+# The same with lazy_slru_download: the computes download the SLRU segments on
+# demand, and the basebackup holds only the segments that the next XID, multixid
+# and multixact member go to.
+#
+def test_multixact_lazy_slru_download(neon_env_builder: NeonEnvBuilder, test_output_dir):
+    env = neon_env_builder.init_start(initial_tenant_conf={"lazy_slru_download": True})
+    check_multixact(env, test_output_dir)
+
+
+def check_multixact(env: NeonEnv, test_output_dir):
     endpoint = env.endpoints.create_start("main")
 
     cur = endpoint.connect().cursor()

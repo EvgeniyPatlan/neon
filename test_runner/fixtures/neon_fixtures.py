@@ -6012,12 +6012,15 @@ def check_restored_datadir_content(
     restored_files = [f for f in restored_files if not f.startswith("pg_notify")]
 
     # pg_xact and pg_multixact files are optional in basebackup: depending on our configuration they
-    # may be omitted and loaded on demand.
+    # may be omitted and loaded on demand. With lazy_slru_download, the basebackup still holds the
+    # segments that the next XID, multixid and multixact member go to; compare those.
     if pgdata_files != restored_files:
+        restored_set = set(restored_files)
         pgdata_files = [
             f
             for f in pgdata_files
-            if not f.startswith("pg_xact") and not f.startswith("pg_multixact")
+            if f in restored_set
+            or (not f.startswith("pg_xact") and not f.startswith("pg_multixact"))
         ]
 
     if ignored_files:
