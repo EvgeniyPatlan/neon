@@ -2,11 +2,15 @@
 REPACK (CONCURRENTLY) on Postgres 19 next to logical replication.
 
 REPACK (CONCURRENTLY) copies the table into a transient one, decodes the changes made meanwhile and
-applies them to the copy with TABLE_*_NO_LOGICAL, so that no decoder sees them a second time: the
-copy's inserts carry no tuple for decoding, and its deletes are flagged XLH_DELETE_NO_LOGICAL, which
-neon_rmgr's decoder must skip like 19's heap decoder does. A subscriber must end up with the
-publisher's rows, and must receive exactly the deletes the users made, none for the transient
-table.
+applies them to the copy with TABLE_*_NO_LOGICAL, so that no decoder sees them a second time. A
+subscriber must end up with the publisher's rows, and must receive exactly the deletes the users
+made, none for the transient table; a slot must decode exactly the users' changes.
+
+This guards that end result. It does not single out neon_rmgr's skip of XLH_DELETE_NO_LOGICAL
+deletes: with the skip removed the test still passes, because the transient table's delete carries
+no old tuple (it has no replica identity index while the changes are applied, and REPLICA IDENTITY
+FULL tables are refused by REPACK CONCURRENTLY), and logical decoding drops such a change for a
+relation it cannot map. No input was found that makes the skip observable.
 """
 
 from __future__ import annotations

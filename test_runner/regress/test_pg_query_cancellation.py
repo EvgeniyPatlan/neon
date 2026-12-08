@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from contextlib import closing
 from typing import TYPE_CHECKING
 
@@ -41,18 +42,21 @@ unfortunate connection startup and request states.
 """
 
 
+# Known issue of Peat's Postgres 19 port. The test lists which request to the pageserver (exists,
+# nblocks, getpage, dbsize) each query needs, and 19's SELECT needs one more: with the `exists`
+# failpoint paused, `SELECT min(id) FROM test1` is cancelled, which it is not on 18. Pruning on
+# access (heap_page_prune_opt) in 19 pins the visibility map page and may record free space in the
+# free space map, which asks the pageserver whether those forks exist and for their pages. See
+# Zabaca/peat README, Known issues. Not strict: it can pass on a build with the pageserver
+# `testing` feature if the cause turns out to be different, and it is skipped without it.
+@pytest.mark.xfail(
+    PgVersion(os.getenv("DEFAULT_PG_VERSION", PgVersion.DEFAULT)) >= PgVersion.V19,
+    strict=False,
+    reason="Postgres 19: a SELECT also asks the pageserver about the visibility map and free"
+    " space map (see Zabaca/peat README, Known issues)",
+)
 def test_cancellations(neon_simple_env: NeonEnv):
     env = neon_simple_env
-    if env.pg_version >= PgVersion.V19:
-        # Known issue of Peat's Postgres 19 port. The test lists which request to the pageserver
-        # (exists, nblocks, getpage, dbsize) each query needs, and 19's SELECT needs one more: with
-        # the `exists` failpoint paused, `SELECT min(id) FROM test1` is cancelled, which it is not
-        # on 18. Pruning on access (heap_page_prune_opt) in 19 pins the visibility map page and may
-        # record free space in the free space map, which asks the pageserver whether those forks
-        # exist and for their pages. See README, Known issues.
-        pytest.xfail(
-            "Postgres 19: a SELECT also asks the pageserver about the visibility map and free space map"
-        )
     ps = env.pageserver
     ps_http = ps.http_client()
     ps_http.is_testing_enabled_or_skip()

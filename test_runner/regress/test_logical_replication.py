@@ -567,7 +567,8 @@ def test_subscriber_synchronous_commit(neon_simple_env: NeonEnv, vanilla_pg: Van
         # `handle_get_page_request rel=<table>_fsm blkno=2`, wait event Neon/PS_ReadIO), which it
         # cannot serve while the WAL is not there. Postgres 19's pruning on access (heap_page_prune_opt)
         # sets a page all-visible and then records its free space (RecordPageWithFreeSpace), which
-        # reads the free space map page; 18 asks for no page here. See README, Known issues.
+        # reads the free space map page; 18 asks for no page here. See Zabaca/peat README, Known
+        # issues.
         pytest.xfail(
             "Postgres 19: a SELECT that prunes a page on access reads a free space map page"
         )
