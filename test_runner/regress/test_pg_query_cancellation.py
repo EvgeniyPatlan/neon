@@ -50,7 +50,9 @@ def test_cancellations(neon_simple_env: NeonEnv):
         # on 18. Pruning on access (heap_page_prune_opt) in 19 pins the visibility map page and may
         # record free space in the free space map, which asks the pageserver whether those forks
         # exist and for their pages. See README, Known issues.
-        pytest.xfail("Postgres 19: a SELECT also asks the pageserver about the visibility map and free space map")
+        pytest.xfail(
+            "Postgres 19: a SELECT also asks the pageserver about the visibility map and free space map"
+        )
     ps = env.pageserver
     ps_http = ps.http_client()
     ps_http.is_testing_enabled_or_skip()

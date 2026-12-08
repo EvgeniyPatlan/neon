@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from fixtures.pg_version import PgVersion
+from fixtures.utils import query_scalar
 
 if TYPE_CHECKING:
     from fixtures.neon_fixtures import NeonEnv
@@ -51,19 +52,23 @@ def test_insert_redo_prune_xid(neon_simple_env: NeonEnv, pg_version: PgVersion):
     with endpoint.cursor() as cur:
         # An all-frozen page needs no pruning: no mark, and PD_ALL_VISIBLE set (0x0004)
         cur.execute("select prune_xid::text, flags from page_header(get_raw_page('frozen', 0))")
-        prune_xid, flags = cur.fetchone()
+        row = cur.fetchone()
+        assert row is not None
+        prune_xid, flags = row
         assert prune_xid == "0", (
             f"frozen: the rebuilt all-frozen page is marked prunable ({prune_xid})"
         )
         assert flags & 0x0004, f"frozen: the rebuilt all-frozen page lacks PD_ALL_VISIBLE ({flags})"
 
         for table in ["single", "multi"]:
-            cur.execute(f"select prune_xid::text from page_header(get_raw_page('{table}', 0))")
-            prune_xid = cur.fetchone()[0]
+            prune_xid = query_scalar(
+                cur, f"select prune_xid::text from page_header(get_raw_page('{table}', 0))"
+            )
             assert prune_xid != "0", f"{table}: the rebuilt page is not marked prunable"
             # Reads prune the full pages on access, which sets their visibility map bits
             for _ in range(2):
                 cur.execute(f"select count(*) from {table}")
-            cur.execute(f"select count(*) from pg_visibility_map('{table}') where all_visible")
-            set_ = cur.fetchone()[0]
+            set_ = query_scalar(
+                cur, f"select count(*) from pg_visibility_map('{table}') where all_visible"
+            )
             assert set_ > 0, f"{table}: no page pruned on access after the restart"

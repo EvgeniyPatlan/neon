@@ -26,29 +26,35 @@ if TYPE_CHECKING:
 ROWS = 100_000
 
 
+def one(cur) -> int:
+    row = cur.fetchone()
+    assert row is not None
+    return int(row[0])
+
+
 def check(endpoint: Endpoint, phase: str) -> dict[str, int]:
     found: dict[str, int] = {}
     with endpoint.cursor() as cur:
         cur.execute(
             "select count(*) from pg_visibility('t') where all_visible and not pd_all_visible"
         )
-        found["map_set_page_clear"] = cur.fetchone()[0]
+        found["map_set_page_clear"] = one(cur)
         cur.execute("select count(*) from pg_visibility('t') where all_visible")
-        found["map_set"] = cur.fetchone()[0]
+        found["map_set"] = one(cur)
         cur.execute("select count(*) from pg_check_visible('t')")
-        found["check_visible"] = cur.fetchone()[0]
+        found["check_visible"] = one(cur)
         cur.execute("select count(*) from pg_check_frozen('t')")
-        found["check_frozen"] = cur.fetchone()[0]
+        found["check_frozen"] = one(cur)
         cur.execute(
             "set enable_indexscan = off; set enable_indexonlyscan = off; set enable_bitmapscan = off"
         )
         cur.execute("select count(*) from t")
-        found["seq_count"] = cur.fetchone()[0]
+        found["seq_count"] = one(cur)
         cur.execute("reset all; set enable_seqscan = off; set enable_bitmapscan = off")
         cur.execute("explain select count(*) from t where id > 0")
         assert "Index Only Scan" in " ".join(r[0] for r in cur.fetchall())
         cur.execute("select count(*) from t where id > 0")
-        found["index_only_count"] = cur.fetchone()[0]
+        found["index_only_count"] = one(cur)
     log.info(f"{phase}: {found}")
     return found
 

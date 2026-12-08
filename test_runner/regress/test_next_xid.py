@@ -273,7 +273,9 @@ def advance_multixid_to(
         of.write("\0" * SLRU_PAGES_PER_SEGMENT * BLCKSZ)
         of.flush()
 
-    segname = member_segment_file_name(MXOffsetToMemberSegment(next_multi_offset), pg_bin.pg_version)
+    segname = member_segment_file_name(
+        MXOffsetToMemberSegment(next_multi_offset), pg_bin.pg_version
+    )
     log.info(f"Creating dummy segment pg_multixact/members/{segname}")
     with open(vanilla_pg.pgdatadir / "pg_multixact" / "members" / segname, "w") as of:
         of.write("\0" * SLRU_PAGES_PER_SEGMENT * BLCKSZ)
