@@ -517,8 +517,16 @@ CreateFakeSharedMemoryAndSemaphores(void)
 
 	size = CalculateShmemSize();
 
-	/* Dummy implementation of PGSharedMemoryCreate() */
-	hdr = (PGShmemHeader *) malloc(size);
+	/*
+	 * Dummy implementation of PGSharedMemoryCreate(). 19's ShmemAllocRaw()
+	 * aligns offsets from the segment start and asserts that the resulting
+	 * address is aligned too (at least PG_CACHE_LINE_SIZE), which holds for
+	 * a page-aligned mmap/shmget segment but not for malloc's 16 bytes. Align
+	 * the fake segment like a real one: on a cassert build every walredo
+	 * process otherwise dies in its first allocation.
+	 */
+	if (posix_memalign((void **) &hdr, PG_IO_ALIGN_SIZE, size) != 0)
+		hdr = NULL;
 	if (!hdr)
 		ereport(FATAL,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
